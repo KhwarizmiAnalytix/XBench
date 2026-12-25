@@ -1,0 +1,102 @@
+{
+  "schema": 1,
+  "suite": "discounting",
+  "tolerance": {
+    "absolute": 1e-15,
+    "relative": 1e-12,
+    "speed": 0.1
+  },
+  "cases": {
+    "discount_factor": {
+      "languages": [
+        "cpp",
+        "capi",
+        "python",
+        "java",
+        "csharp",
+        "excel"
+      ],
+      "value": 0.8607079764250578
+    },
+    "discount_factors": {
+      "languages": [
+        "cpp",
+        "python",
+        "java",
+        "csharp",
+        "excel"
+      ],
+      "value": [
+        0.9925280548191384,
+        0.9851119396030626,
+        0.9704455335485082,
+        0.9417645335842487,
+        0.8607079764250578,
+        0.7408182206817179,
+        0.40656965974059917
+      ]
+    },
+    "annuity_30y": {
+      "languages": [
+        "cpp",
+        "capi",
+        "python",
+        "java",
+        "csharp",
+        "excel"
+      ],
+      "value": 19.48577972544781
+    }
+  },
+  "speed": {
+    "Apple M4 Pro, Darwin arm64": {
+      "cpp": {
+        "cpu_time_ns": {
+          "discount_factor": 2.19753,
+          "discount_factors": 30.63,
+          "annuity_30y": 58.8367
+        },
+        "environment": "clang 23.1.7"
+      },
+      "capi": {
+        "cpu_time_ns": {
+          "discount_factor": 3.48338,
+          "annuity_30y": 60.4095
+        },
+        "environment": "clang 23.1.7"
+      },
+      "python": {
+        "cpu_time_ns": {
+          "discount_factor": 48.4565,
+          "discount_factors": 216.57,
+          "annuity_30y": 104.468
+        },
+        "environment": "CPython 3.12.10"
+      },
+      "java": {
+        "cpu_time_ns": {
+          "discount_factor": 23.6808,
+          "discount_factors": 206.617,
+          "annuity_30y": 82.168
+        },
+        "environment": "Java 27.0.1.1"
+      },
+      "csharp": {
+        "cpu_time_ns": {
+          "discount_factor": 49.585,
+          "discount_factors": 253.386,
+          "annuity_30y": 106.343
+        },
+        "environment": ".NET 11.0.1"
+      },
+      "excel": {
+        "cpu_time_ns": {
+          "discount_factor": 1667.11,
+          "discount_factors": 7229.6,
+          "annuity_30y": 1744.76
+        },
+        "environment": "CPython 3.12.10"
+      }
+    }
+  }
+}

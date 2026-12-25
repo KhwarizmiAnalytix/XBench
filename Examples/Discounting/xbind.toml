@@ -1,0 +1,14 @@
+[library]
+target = "Discounting"
+include = ["include"]
+headers = ["include/discounting.h"]
+
+[bindings]
+languages = ["python"]
+
+[expose]
+functions = [
+    "discounting::discount_factor",
+    "discounting::discount_factors",
+    "discounting::annuity",
+]

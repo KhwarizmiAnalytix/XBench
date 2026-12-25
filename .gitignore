@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.egg-info/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+.lintbin/
+build*/
+dist/
+# Written by xbench run for review; accept one by moving it over its reference.
+*.new.json

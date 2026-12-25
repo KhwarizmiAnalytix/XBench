@@ -1,0 +1,43 @@
+[build-system]
+requires = ["setuptools>=77", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "xbench"
+version = "0.1.0"
+description = "Check the values and the speed of a C++ library and its language bindings against JSON references"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "PolyForm-Noncommercial-1.0.0 OR LicenseRef-Commercial"
+classifiers = ["Programming Language :: Python :: 3"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "mypy>=1.10", "ruff==0.13.1"]
+
+[project.scripts]
+xbench = "xbench.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+xbench = [
+    "py.typed",
+    "cmake/*.cmake",
+    "harness/cpp/xbench/*.h",
+    "harness/java/xbench/*.java",
+    "harness/csharp/*.cs",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["Testing/Python"]
+markers = ["e2e: builds the C++ harness or the Discounting example"]
+
+[tool.codespell]
+skip = "ThirdParty,third_party,vendor,.git,build,build_*,build-*,bazel-*,.venv,__pycache__"
+
+[tool.ruff]
+line-length = 88
+target-version = "py312"
+
+[tool.ruff.format]
