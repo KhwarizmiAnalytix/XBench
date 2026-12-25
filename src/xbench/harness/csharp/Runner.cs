@@ -21,6 +21,7 @@ namespace XBench
         readonly string language;
         readonly StringBuilder cases = new StringBuilder();
         readonly HashSet<string> names = new HashSet<string>();
+        readonly string filter = Setting("XBENCH_FILTER", "");
         readonly bool valuesOnly = Setting("XBENCH_VALUES_ONLY", "0") == "1";
         readonly int repetitions = int.Parse(Setting("XBENCH_REPETITIONS", "5"), CultureInfo.InvariantCulture);
         readonly double minTimeNs = 1e6 * double.Parse(Setting("XBENCH_MIN_TIME_MS", "100"), CultureInfo.InvariantCulture);
@@ -31,10 +32,14 @@ namespace XBench
             this.language = language;
         }
 
-        /// <summary>Records what <paramref name="function"/> returns, then times it. Do the set-up outside it.</summary>
+        /// <summary>
+        /// Records what <paramref name="function"/> returns, then times it. Do the set-up outside it.
+        /// A case whose name does not contain XBENCH_FILTER is left out.
+        /// </summary>
         public void Run<T>(string name, Func<T> function)
         {
             if (!names.Add(name)) throw new ArgumentException("xbench: case defined twice: " + name);
+            if (!name.Contains(filter, StringComparison.Ordinal)) return;
             if (cases.Length > 0) cases.Append(',');
             AppendText(cases, name);
             cases.Append(":{\"value\":");

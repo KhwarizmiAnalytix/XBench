@@ -226,6 +226,7 @@ class runner
 public:
     runner(std::string_view suite, std::string_view language)
         : suite_(suite), language_(language),
+          filter_(detail::environment_variable("XBENCH_FILTER", "")),
           values_only_(detail::environment_variable("XBENCH_VALUES_ONLY", "0") == "1"),
           repetitions_(std::stoi(detail::environment_variable("XBENCH_REPETITIONS", "5"))),
           min_time_ns_(1e6 * std::stod(detail::environment_variable("XBENCH_MIN_TIME_MS", "100")))
@@ -233,11 +234,16 @@ public:
     }
 
     /// Records what `function` returns, then times it. Do the set-up outside it.
+    /// A case whose name does not contain XBENCH_FILTER is left out.
     template <std::invocable F> void run(std::string_view name, F&& function)
     {
         if (!names_.emplace(name).second)
         {
             throw std::invalid_argument("xbench: case defined twice: " + std::string(name));
+        }
+        if (name.find(filter_) == std::string_view::npos)
+        {
+            return;
         }
         cases_ += cases_.empty() ? "" : ",";
         detail::append_text(cases_, name);
@@ -314,6 +320,7 @@ private:
 
     std::string           suite_;
     std::string           language_;
+    std::string           filter_;
     bool                  values_only_;
     int                   repetitions_;
     double                min_time_ns_;

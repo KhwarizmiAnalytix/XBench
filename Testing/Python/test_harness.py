@@ -52,6 +52,7 @@ def check(command: list[str], language: str, output: Path) -> None:
         "XBENCH_OUTPUT": str(output),
         "XBENCH_REPETITIONS": "3",
         "XBENCH_MIN_TIME_MS": "1",
+        "XBENCH_FILTER": "",
     }
     subprocess.run(command, env=environment, check=True)
     data = cmp.check_result(
@@ -64,6 +65,10 @@ def check(command: list[str], language: str, output: Path) -> None:
     for case in data["cases"].values():
         assert len(case["samples_ns"]) == 3
         assert all(ns >= 0 for ns in case["samples_ns"])
+
+    subprocess.run(command, env={**environment, "XBENCH_FILTER": "in"}, check=True)
+    data = json.loads(output.read_text(encoding="utf-8"))
+    assert list(data["cases"]) == ["tiny", "infinities", "integer"]
 
 
 def same(value: Any) -> Any:
@@ -91,6 +96,7 @@ def test_python_refuses_what_it_cannot_record() -> None:
 
 def test_python_refuses_a_case_defined_twice(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("XBENCH_VALUES_ONLY", "1")
+    monkeypatch.setenv("XBENCH_FILTER", "b")  # also when the case is left out
     bench = xbench.Runner("harness")
     bench.run("a", lambda: 1)
     with pytest.raises(ValueError, match="twice"):

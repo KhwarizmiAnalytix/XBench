@@ -7,7 +7,7 @@ reference. `README.md` describes the behaviour.
   tolerance, statistics or status is in `src/xbench/compare.py`, so all languages are judged alike.
 - The four harnesses write the same JSON for the same value and time in the same way. Change
   them together, with `Testing/{Cxx,Java,CSharp}/HarnessValues.*` and `test_harness.py`.
-- Raise `RESULT_SCHEMA` or `REFERENCE_SCHEMA` when the meaning of a file changes.
+- Raise `RESULT_SCHEMA`, `REFERENCE_SCHEMA` or `REPORT_SCHEMA` when the meaning of a file changes.
 - Never overwrite a reference: write the `.new.json` file and let the user accept it.
 - Keep the package free of dependencies, and the harnesses to the standard library.
 - `mypy-strict.ini` and the other lint files are managed by the shared lint policy.

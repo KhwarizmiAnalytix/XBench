@@ -11,13 +11,14 @@ from __future__ import annotations
 import copy
 import statistics
 from collections.abc import Iterator, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any
 
 from xbench.harness import RESULT_SCHEMA
 
 REFERENCE_SCHEMA = 1
+REPORT_SCHEMA = 1
 DEFAULT_TOLERANCE = {"absolute": 1e-15, "relative": 1e-12, "speed": 0.1}
 
 Json = dict[str, Any]
@@ -44,6 +45,10 @@ class Check:
     status: Status
     summary: str
     diffs: list[str] = field(default_factory=list)
+    # Of a speed only.
+    cpu_time_ns: float | None = None
+    reference_ns: float | None = None
+    spread: float | None = None
 
 
 @dataclass
@@ -146,6 +151,47 @@ def value_diffs(
         yield f"{path}: reference {reference!r}, got {actual!r}"
 
 
+def _numbers(
+    reference: Any, actual: Any, path: str = "value"
+) -> Iterator[tuple[str, float, float]]:
+    """The path and the two numbers of each pair in two values of the same shape."""
+    if isinstance(reference, list):
+        for i, (r, a) in enumerate(zip(reference, actual)):
+            yield from _numbers(r, a, f"{path}[{i}]")
+    elif isinstance(reference, dict):
+        for key in reference:
+            yield from _numbers(reference[key], actual[key], f"{path}.{key}")
+    elif _is_number(reference):
+        yield path, reference, actual
+
+
+def _largest_difference(reference: Any, actual: Any, tolerance: Json) -> str:
+    """How far a value within tolerance is: the pair that uses most of its tolerance."""
+    worst, text = 0.0, "equal to the reference"
+    for path, r, a in _numbers(reference, actual):
+        difference = abs(a - r)
+        if difference == 0:
+            continue
+        limit = max(tolerance["absolute"], tolerance["relative"] * abs(r))
+        if difference / limit > worst:
+            worst = difference / limit
+            place = "" if path == "value" else f" at {path}"
+            ratio = f", relative {difference / abs(r):.3g}" if r else ""
+            text = f"difference {difference:.3g}{ratio}{place}, within tolerance"
+    return text
+
+
+def spread(samples: Sequence[float]) -> float | None:
+    """The median distance to the median, relative to it: half the samples are nearer.
+
+    Like the median that is compared, it ignores a few outliers.
+    """
+    middle = statistics.median(samples)
+    if len(samples) < 2 or not middle > 0:
+        return None
+    return statistics.median(abs(ns - middle) for ns in samples) / middle
+
+
 def _nanoseconds(ns: float) -> str:
     for unit, size in (("s", 1e9), ("ms", 1e6), ("us", 1e3)):
         if ns >= size:
@@ -172,44 +218,45 @@ def _check_value(
         return Check(
             name, language, "value", Status.NEW, "matches; language not recorded yet"
         )
-    return Check(name, language, "value", Status.PASS, "within tolerance")
+    text = _largest_difference(entry["value"], actual, tolerance)
+    return Check(name, language, "value", Status.PASS, text)
 
 
 def _check_speed(
     name: str,
     language: str,
     reference_ns: float | None,
-    actual_ns: float,
+    samples: Sequence[float],
     tolerance: float,
 ) -> Check:
+    actual_ns = statistics.median(samples)
+    noise = spread(samples)
+    text = _nanoseconds(actual_ns) + ("" if noise is None else f" ±{noise:.1%}")
+    diffs: list[str] = []
     if reference_ns is None:
-        return Check(
-            name,
-            language,
-            "speed",
-            Status.NEW,
-            f"{_nanoseconds(actual_ns)}, no reference on this machine",
-        )
-    change = actual_ns / reference_ns - 1
-    text = (
-        f"{_nanoseconds(actual_ns)}, reference {_nanoseconds(reference_ns)}, "
-        f"{change:+.1%}"
-    )
-    if abs(change) <= tolerance:
-        return Check(name, language, "speed", Status.PASS, text)
-    word = "slower" if change > 0 else "faster"
+        status = Status.NEW
+        text += ", no reference on this machine"
+    else:
+        change = actual_ns / reference_ns - 1
+        text += f", reference {_nanoseconds(reference_ns)}, {change:+.1%}"
+        status = Status.PASS
+        if abs(change) > tolerance:
+            status = Status.FAIL
+            word = "slower" if change > 0 else "faster"
+            diffs = [f"speed: {word}: {text} (tolerance {tolerance:.0%})"]
+            text = "outside tolerance"
     return Check(
-        name,
-        language,
-        "speed",
-        Status.FAIL,
-        "outside tolerance",
-        [f"speed: {word}: {text} (tolerance {tolerance:.0%})"],
+        name, language, "speed", status, text, diffs, actual_ns, reference_ns, noise
     )
 
 
-def compare(reference: Json, results: Sequence[Json], host: str) -> Comparison:
+def compare(
+    reference: Json, results: Sequence[Json], host: str, case_filter: str = ""
+) -> Comparison:
     """Check ``results``, one per language, and build the updated reference.
+
+    With ``case_filter``, the harnesses ran only the cases whose name contains it, so
+    the others are not missing.
 
     The updated reference takes a new value from the first language that differs, and
     keeps every entry that is within tolerance, so that references do not drift.
@@ -247,14 +294,19 @@ def compare(reference: Json, results: Sequence[Json], host: str) -> Comparison:
 
             if not case["samples_ns"] or not result["optimized"]:
                 continue
-            actual_ns = statistics.median(case["samples_ns"])
             reference_ns = speeds.get("cpu_time_ns", {}).get(name)
+            limit = tolerance["speed"]
             check = _check_speed(
-                name, language, reference_ns, actual_ns, tolerance["speed"]
+                name, language, reference_ns, case["samples_ns"], limit
             )
             checks.append(check)
             if check.status is not Status.PASS:
-                new_speeds[name] = float(f"{actual_ns:.6g}")
+                new_speeds[name] = float(f"{check.cpu_time_ns:.6g}")
+            if check.spread is not None and check.spread > limit:
+                notes.append(
+                    f"{name}: {language} speed is unreliable, its samples spread by "
+                    f"±{check.spread:.1%} and the tolerance is {limit:.0%}"
+                )
 
         if new_speeds:
             machine = updated["speed"].setdefault(host, {})
@@ -265,6 +317,8 @@ def compare(reference: Json, results: Sequence[Json], host: str) -> Comparison:
     for result in results:
         language = result["language"]
         for name, entry in reference["cases"].items():
+            if case_filter not in name:
+                continue
             if language in entry["languages"] and name not in result["cases"]:
                 diff = f"value: {language} no longer runs this case"
                 checks.append(
@@ -285,6 +339,140 @@ def compare(reference: Json, results: Sequence[Json], host: str) -> Comparison:
                     f"whose value is the new one"
                 )
     return Comparison(checks, notes, updated)
+
+
+def speed_ratios(checks: Sequence[Check], baseline: str) -> dict[str, dict[str, float]]:
+    """Case -> language -> its time divided by that of ``baseline``.
+
+    A case that the baseline or every other language lacks is left out.
+    """
+    times: dict[str, dict[str, float]] = {}
+    for c in checks:
+        if c.cpu_time_ns:
+            times.setdefault(c.case, {})[c.language] = c.cpu_time_ns
+    return {
+        case: {language: ns / row[baseline] for language, ns in row.items()}
+        for case, row in times.items()
+        if baseline in row and len(row) > 1
+    }
+
+
+def report(
+    comparison: Comparison, results: Sequence[Json], host: str, case_filter: str = ""
+) -> Json:
+    """The outcome as data, for other tools.
+
+    ``context`` and ``benchmarks`` use the field names of Google Benchmark, so that a
+    tool that reads the CPU times of its JSON reads these too.
+    """
+    return {
+        "schema": REPORT_SCHEMA,
+        "suite": results[0]["suite"],
+        "filter": case_filter,
+        "passed": not comparison.failed,
+        "context": {"cpu": host},
+        "benchmarks": [
+            {
+                "name": f"{c.case}/{c.language}",
+                "cpu_time": c.cpu_time_ns,
+                "time_unit": "ns",
+                "spread": c.spread,
+                "reference_cpu_time": c.reference_ns,
+            }
+            for c in comparison.checks
+            if c.kind == "speed"
+        ],
+        "checks": [
+            {
+                "case": c.case,
+                "language": c.language,
+                "kind": c.kind,
+                "status": c.status.value,
+                "summary": c.summary,
+                "diffs": c.diffs,
+            }
+            for c in comparison.checks
+        ],
+        "notes": comparison.notes,
+        "results": list(results),  # what `xbench compare` reads
+    }
+
+
+def compare_saved(
+    reference: Json, saved: Any, host: str | None, default_host: str
+) -> tuple[Comparison, list[str], str]:
+    """Compare a saved report, or another reference file, with ``reference``.
+
+    Returns the comparison, its languages and the machine whose speeds it compares:
+    ``host``, or else the one that ``saved`` was measured on.
+    """
+    if isinstance(saved, dict) and "results" in saved:
+        if saved.get("schema") != REPORT_SCHEMA:
+            raise SchemaError(f"not an xbench report of schema {REPORT_SCHEMA}")
+        if missing := {"context", "filter"} - set(saved):
+            raise SchemaError(f"missing {', '.join(sorted(missing))}")
+        results = [
+            check_result(r, r["language"], reference["suite"]) for r in saved["results"]
+        ]
+        host = host or saved["context"]["cpu"]
+        comparison = compare(reference, results, host, saved["filter"])
+        return comparison, [r["language"] for r in results], host
+
+    saved = check_reference(saved)
+    if saved["suite"] != reference["suite"]:
+        raise SchemaError(f"holds suite {saved['suite']!r}, not {reference['suite']!r}")
+    # `xbench run` changes the speeds of the machine it runs on.
+    changed = [h for h, s in saved["speed"].items() if s != reference["speed"].get(h)]
+    host = host or (default_host if default_host in changed else None)
+    host = host or (changed[0] if changed else default_host)
+    results = _as_results(reference, saved, host)
+    comparison = compare(reference, results, host)
+    if others := [h for h in changed if h != host]:
+        comparison.notes.append(
+            f"speeds also differ for {'; '.join(others)}: choose one with --host"
+        )
+    # The languages share one value in such a file, so say once how it differs.
+    checks: list[Check] = []
+    seen: set[str] = set()
+    for c in comparison.checks:
+        holds = c.language in saved["cases"].get(c.case, {}).get("languages", [])
+        if c.kind == "value" and holds and c.status is not Status.NEW:
+            if c.case in seen:
+                continue
+            seen.add(c.case)
+            c = replace(c, language="all")
+        checks.append(c)
+    comparison.checks = checks
+    return comparison, [r["language"] for r in results], host
+
+
+def _as_results(reference: Json, saved: Json, host: str) -> list[Json]:
+    """What the harnesses would have written to give the reference file ``saved``."""
+    languages: dict[str, None] = {}  # an ordered set
+    for file in (saved, reference):
+        for case in file["cases"].values():
+            languages.update(dict.fromkeys(case["languages"]))
+    results: list[Json] = []
+    for language in languages:
+        speeds = saved["speed"].get(host, {}).get(language, {})
+        old = reference["speed"].get(host, {}).get(language, {})
+        times = speeds.get("cpu_time_ns", {})
+        results.append(
+            {
+                "language": language,
+                "environment": speeds.get("environment", old.get("environment")),
+                "optimized": True,
+                "cases": {
+                    name: {
+                        "value": case["value"],
+                        "samples_ns": [times[name]] if name in times else [],
+                    }
+                    for name, case in saved["cases"].items()
+                    if language in case["languages"]
+                },
+            }
+        )
+    return results
 
 
 def _tolerance(reference: Json, name: str) -> Json:

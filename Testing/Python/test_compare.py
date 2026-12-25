@@ -200,6 +200,104 @@ def test_another_compiler_is_noted() -> None:
     assert "compiler 1" in note and "compiler 2" in note
 
 
+def test_a_case_that_the_filter_leaves_out_is_not_missing() -> None:
+    base = reference(result("cpp", {"df_1y": 1.0, "df_5y": 2.0, "npv": 3.0}))
+    only = result("cpp", {"df_1y": 1.0})
+    comparison = cmp.compare(base, [only], HOST, "df")
+    assert [c.case for c in failures(comparison)] == ["df_5y"]  # this one is lost
+    assert set(comparison.updated["cases"]) == {"df_1y", "npv"}
+    assert not cmp.compare(base, [only], HOST, "1y").failed
+
+
+@pytest.mark.parametrize(
+    ("expected", "actual", "text"),
+    [
+        (1.0, 1.0, "equal to the reference"),
+        ("a", "a", "equal to the reference"),
+        (2.0, 2.0 + 2**-40, "difference 9.09e-13, relative 4.55e-13, within"),
+        # The largest share of its tolerance counts, not the largest difference.
+        (
+            {"x": [1e6, 1.0]},
+            {"x": [1e6 + 2**-30, 1.0 + 2**-41]},
+            "difference 4.55e-13, relative 4.55e-13 at value.x[1], within",
+        ),
+        (0.0, 5e-16, "difference 5e-16, within"),
+    ],
+)
+def test_a_value_that_passes_shows_its_difference(
+    expected: Any, actual: Any, text: str
+) -> None:
+    base = reference(result("cpp", {"a": expected}))
+    check = cmp.compare(base, [result("cpp", {"a": actual})], HOST).checks[0]
+    assert check.status is Status.PASS
+    assert check.summary.startswith(text)
+
+
+def test_compare_two_reference_files() -> None:
+    old = reference(
+        result("cpp", {"a": 1.0, "b": 2.0, "c": 3.0}),
+        result("java", {"a": 1.0, "b": 2.0, "c": 3.0}),
+    )
+    new = cmp.compare(
+        old,
+        [
+            result("cpp", {"a": 1.5, "b": 2.0, "c": 3.0}, 150),
+            result("java", {"a": 1.5, "b": 2.0}),
+        ],
+        HOST,
+    ).updated
+    comparison, languages, host = cmp.compare_saved(old, new, None, "this machine")
+    assert (languages, host) == (["cpp", "java"], HOST)
+    assert [(c.case, c.language, c.kind) for c in failures(comparison)] == [
+        ("a", "all", "value"),  # once: the file has one value for every language
+        ("a", "cpp", "speed"),
+        ("b", "cpp", "speed"),
+        ("c", "cpp", "speed"),
+        ("c", "java", "value"),  # lost
+    ]
+    same, _, _ = cmp.compare_saved(old, old, None, HOST)
+    assert not same.failed and not same.notes
+    with pytest.raises(SchemaError, match="holds suite 't'"):
+        cmp.compare_saved(old, cmp.new_reference("t"), None, HOST)
+
+
+def test_compare_reference_files_of_several_machines() -> None:
+    old = reference(result("cpp", {"a": 1.0}))
+    new = copy.deepcopy(old)
+    new["speed"][HOST]["cpp"]["cpu_time_ns"]["a"] = 200.0
+    new["speed"]["other"] = copy.deepcopy(new["speed"][HOST])
+    comparison, _, host = cmp.compare_saved(old, new, None, HOST)
+    assert host == HOST and comparison.failed
+    assert "other: choose one with --host" in comparison.notes[0]
+    comparison, _, host = cmp.compare_saved(old, new, "other", HOST)
+    assert host == "other" and not comparison.failed  # a new machine
+
+
+def test_spread_ignores_an_outlier() -> None:
+    assert cmp.spread([100.0, 101.0, 99.0, 100.0, 500.0]) == pytest.approx(0.01)
+    assert cmp.spread([100.0]) is None
+    assert cmp.spread([0.0, 0.0, 0.0]) is None
+
+
+def test_a_speed_with_a_wide_spread_is_noted() -> None:
+    base = reference(result("cpp", {"a": 1.0}))
+    noisy = result("cpp", {"a": 1.0})
+    noisy["cases"]["a"]["samples_ns"] = [70.0, 75.0, 100.0, 125.0, 130.0]
+    comparison = cmp.compare(base, [noisy], HOST)
+    assert not comparison.failed
+    assert "±25.0%" in comparison.checks[-1].summary
+    assert "a: cpp speed is unreliable" in comparison.notes[0]
+
+
+def test_speed_ratios_need_the_baseline_and_another_language() -> None:
+    results = [
+        result("cpp", {"a": 1.0, "b": 1.0}, 50),
+        result("python", {"a": 1.0, "c": 1.0}, 200),
+    ]
+    checks = cmp.compare(cmp.new_reference("s"), results, HOST).checks
+    assert cmp.speed_ratios(checks, "cpp") == {"a": {"cpp": 1.0, "python": 4.0}}
+
+
 @pytest.mark.parametrize(
     ("change", "message"),
     [

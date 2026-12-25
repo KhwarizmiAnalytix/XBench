@@ -10,8 +10,10 @@ import java.lang.management.ThreadMXBean;
 import java.lang.reflect.Array;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.Supplier;
 
 /** The Java harness of xbench. It writes the same JSON as the C++, Python and C# ones. */
@@ -23,7 +25,9 @@ public final class Runner {
 
     private final String suite;
     private final String language;
+    private final Set<String> names = new HashSet<>();
     private final Map<String, String> cases = new LinkedHashMap<>();
+    private final String filter = setting("XBENCH_FILTER", "");
     private final boolean valuesOnly = setting("XBENCH_VALUES_ONLY", "0").equals("1");
     private final int repetitions = Integer.parseInt(setting("XBENCH_REPETITIONS", "5"));
     private final double minTimeNs =
@@ -38,10 +42,16 @@ public final class Runner {
         this.language = language;
     }
 
-    /** Records what {@code function} returns, then times it. Do the set-up outside it. */
+    /**
+     * Records what {@code function} returns, then times it. Do the set-up outside it. A case
+     * whose name does not contain XBENCH_FILTER is left out.
+     */
     public void run(String name, Supplier<?> function) {
-        if (cases.containsKey(name)) {
+        if (!names.add(name)) {
             throw new IllegalArgumentException("xbench: case defined twice: " + name);
+        }
+        if (!name.contains(filter)) {
+            return;
         }
         var out = new StringBuilder("{\"value\":");
         append(out, function.get());

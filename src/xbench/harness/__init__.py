@@ -49,15 +49,23 @@ class Runner:
     def __init__(self, suite: str, language: str = "python") -> None:
         self._suite = suite
         self._language = language
+        self._names: set[str] = set()
         self._cases: dict[str, dict[str, Any]] = {}
+        self._filter = os.environ.get("XBENCH_FILTER", "")
         self._speed = os.environ.get("XBENCH_VALUES_ONLY", "0") != "1"
         self._repetitions = int(os.environ.get("XBENCH_REPETITIONS", "5"))
         self._min_time_ns = int(os.environ.get("XBENCH_MIN_TIME_MS", "100")) * 1_000_000
 
     def run(self, name: str, function: Callable[[], Any]) -> None:
-        """Record what ``function`` returns, then time it. Do the set-up outside it."""
-        if name in self._cases:
+        """Record what ``function`` returns, then time it. Do the set-up outside it.
+
+        A case whose name does not contain ``XBENCH_FILTER`` is left out.
+        """
+        if name in self._names:
             raise ValueError(f"xbench: case {name!r} is defined twice")
+        self._names.add(name)
+        if self._filter not in name:
+            return
         value = _plain(function())
         samples = self._time(function) if self._speed else []
         self._cases[name] = {"value": value, "samples_ns": samples}

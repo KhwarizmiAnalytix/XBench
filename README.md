@@ -8,8 +8,8 @@ It works with C++, the C ABI, Python, Java, C# and Excel add-ins, and fits libra
 bound with [XBind](https://github.com/KhwarizmiAnalytix/XBind).
 
 ```text
-PASS  annuity_30y       cpp     value  within tolerance
-PASS  annuity_30y       cpp     speed  58.76 ns, reference 58.84 ns, -0.1%
+PASS  annuity_30y       cpp     value  equal to the reference
+PASS  annuity_30y       cpp     speed  58.76 ns ±0.4%, reference 58.84 ns, -0.1%
 FAIL  annuity_30y       python  value  outside tolerance
         value: reference 19.48577972544781, got 19.48577972644781, difference 1e-09, relative 5.13e-11 (tolerance 1e-15 absolute, 1e-12 relative)
 FAIL: 1 value(s) and 0 speed(s) differ, of 34 checks
@@ -21,7 +21,7 @@ New values: reference/discounting.new.json
 Each language has a small benchmark program that uses the harness of that language. The
 harness calls each case once for its value, times it, and writes both as JSON.
 `xbench run` starts the programs and compares what they wrote with the reference. Only
-`xbench run` decides what is within tolerance, so every language is judged alike.
+`xbench` decides what is within tolerance, so every language is judged alike.
 
 ## Quick start
 
@@ -64,6 +64,54 @@ xbench run --reference reference/curves.json --runner cpp=build/curves_benchmark
 
 The first run has no reference, so it fails and writes `reference/curves.new.json`. Review
 that file, then move it over `reference/curves.json`. Do the same after an intended change.
+
+### Compare a result with a reference
+
+Every run shows how far each result is from the reference, also when it passes. To see the
+differences again without running anything:
+
+```bash
+xbench compare reference/curves.json                # with reference/curves.new.json
+xbench compare reference/curves.json report.json    # with a run saved by --export-json
+xbench compare reference/curves.json older.json     # with another reference file
+```
+
+The first one shows what you are about to accept. The tolerances are those of the first file,
+the report and the exit status are those of `xbench run`, and nothing is written. Speeds are
+compared for the machine that the result comes from; choose another with `--host`. A reference
+file has one value for all languages, so its value lines say `all`.
+
+### Run some of the cases
+
+`--filter df` runs only the cases whose name contains `df`, in every language. The others are
+not reported as lost. Through ctest, set the variable instead:
+
+```bash
+XBENCH_FILTER=df ctest -L benchmark -V
+```
+
+Java and C# may compile a case differently when it runs alone, so accept new speeds from a
+full run.
+
+### See what a binding costs
+
+With several languages, the report ends with their times relative to the first runner:
+
+```text
+time / cpp            capi    python      java    csharp     excel
+annuity_30y          1.02x     1.76x     1.40x     1.79x    29.59x
+discount_factor      1.58x    21.89x    10.65x    21.93x   754.26x
+discount_factors         -     6.62x     6.52x     7.67x   221.83x
+```
+
+This table is information only: it never fails a run.
+
+### Use the results in another tool
+
+`xbench run --export-json report.json` also writes the outcome: every check with its status, the
+notes, the results of each language, and a `benchmarks` list with the `name`, `cpu_time` and `time_unit` fields of Google Benchmark. It
+has no `real_time`, because XBench measures only CPU time. A run that ends with status 2 writes
+no such file.
 
 ## Use it from CMake
 
@@ -148,8 +196,12 @@ takes the first runner's (put `cpp` first) and the report names the others.
 Each case runs for at least 100 ms per repetition, after a warm-up, and the median CPU time of
 five repetitions counts. When a speed is new or outside tolerance, the program runs twice more
 and the median of the three processes counts, because one process can be off by several percent
-for its whole life. Change this with `--min-time-ms`, `--repetitions` and `--retries`, or skip
-speed with `--values-only`.
+for its whole life. The `±` after a time is the median distance of the samples to their median.
+When it exceeds the speed tolerance, a note calls the speed unreliable: quiet the machine or
+raise `--min-time-ms` before you trust it.
+
+Change the measurement with `--min-time-ms`, `--repetitions` and `--retries`, or skip speed with
+`--values-only`.
 
 Limits:
 
