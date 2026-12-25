@@ -72,7 +72,7 @@ def new_reference(suite: str) -> Json:
     }
 
 
-def _check_tolerance(tolerance: Any, where: str, complete: bool) -> None:
+def check_tolerance(tolerance: Any, where: str, complete: bool) -> None:
     if not isinstance(tolerance, dict):
         raise SchemaError(f"{where}: tolerance must be an object")
     if unknown := set(tolerance) - set(DEFAULT_TOLERANCE):
@@ -90,11 +90,11 @@ def check_reference(data: Any) -> Json:
         raise SchemaError(f"not an xbench reference of schema {REFERENCE_SCHEMA}")
     if missing := {"suite", "tolerance", "cases", "speed"} - set(data):
         raise SchemaError(f"missing {', '.join(sorted(missing))}")
-    _check_tolerance(data["tolerance"], "suite", complete=True)
+    check_tolerance(data["tolerance"], "suite", complete=True)
     for name, case in data["cases"].items():
         if not isinstance(case, dict) or not {"value", "languages"} <= set(case):
             raise SchemaError(f"case {name}: needs value and languages")
-        _check_tolerance(case.get("tolerance", {}), f"case {name}", complete=False)
+        check_tolerance(case.get("tolerance", {}), f"case {name}", complete=False)
     return data
 
 

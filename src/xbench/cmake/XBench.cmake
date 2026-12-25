@@ -9,7 +9,7 @@ get_filename_component(
 set(_XBENCH_HARNESS_DIR "${_XBENCH_HARNESS_DIR}" CACHE INTERNAL "")
 
 # ~~~
-# xbench_add_suite(<name> REFERENCE <json>
+# xbench_add_suite(<name> REFERENCE <json or folder>
 #   [CPP <target>]           executable that uses xbench/xbench.h
 #   [CAPI <target>]          the same, for a program that calls the C ABI
 #   [BINDINGS <target>]      the library given to xbind_add_bindings()

@@ -5,6 +5,7 @@
 
 xbench run --reference curves.json --runner cpp=build/bench
 xbench compare curves.json [report.json]
+xbench accept curves.json
 xbench cmake-dir
 
 Exit status of run and compare: 0 when nothing is outside tolerance, 1 when something
@@ -24,7 +25,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from xbench import compare as cmp
+from xbench import compare as cmp, folder as fld
 from xbench.compare import Comparison, Json, SchemaError, Status
 
 RED, GREEN, YELLOW = "31", "32", "33"
@@ -71,7 +72,12 @@ def _parser() -> argparse.ArgumentParser:
     parser.formatter_class = argparse.RawDescriptionHelpFormatter
     commands = parser.add_subparsers(dest="command", required=True)
     run = commands.add_parser("run", help="run the benchmarks and compare the results")
-    run.add_argument("--reference", type=Path, required=True, help="the reference JSON")
+    run.add_argument(
+        "--reference",
+        type=Path,
+        required=True,
+        help="the reference JSON, or a folder with a file per language and case",
+    )
     run.add_argument(
         "--runner",
         type=_runner,
@@ -84,7 +90,8 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument(
         "--output",
         type=Path,
-        help="the updated reference (default: <reference>.new.json beside it)",
+        help="the updated reference (default: <reference>.new.json beside it; for a "
+        "folder, <case>.new.json beside each file that differs)",
     )
     run.add_argument(
         "--filter",
@@ -114,7 +121,7 @@ def _parser() -> argparse.ArgumentParser:
     compare = commands.add_parser(
         "compare", help="show how saved results differ from a reference; run nothing"
     )
-    compare.add_argument("reference", type=Path, help="the reference JSON")
+    compare.add_argument("reference", type=Path, help="the reference JSON or folder")
     compare.add_argument(
         "result",
         type=Path,
@@ -129,6 +136,14 @@ def _parser() -> argparse.ArgumentParser:
         command.add_argument(
             "--color", choices=("auto", "always", "never"), default="auto"
         )
+    accept = commands.add_parser("accept", help="put the new files in place")
+    accept.add_argument("reference", type=Path, help="the reference JSON or folder")
+    accept.add_argument(
+        "--filter",
+        default="",
+        metavar="TEXT",
+        help="of a folder, only the cases whose file name contains TEXT",
+    )
     commands.add_parser("cmake-dir", help="print the value for XBench_DIR")
     return parser
 
@@ -254,7 +269,54 @@ def _read_reference(path: Path) -> Json:
         raise SchemaError(f"{path}: {error}") from error
 
 
+def _compare_folder(args: argparse.Namespace) -> int:
+    references = fld.read(args.reference)
+    if not references:
+        raise SchemaError(f"{args.reference}: holds no reference")
+    path = args.result or args.reference
+    if args.result is None and not fld.new_files(path):
+        raise SchemaError(
+            f"{path} holds no {fld.NEW} file: xbench run writes one when a case "
+            "differs. Name the result to compare"
+        )
+    try:
+        saved = (
+            fld.read(path, with_new=args.result is None)
+            if path.is_dir()
+            else json.loads(path.read_text(encoding="utf-8"))
+        )
+        if not path.is_dir() and not (isinstance(saved, dict) and "results" in saved):
+            raise SchemaError("neither a folder nor a report of --export-json")
+        comparison, languages, host = fld.compare_saved(
+            references, saved, args.host, host_name()
+        )
+    except (SchemaError, json.JSONDecodeError, OSError) as error:
+        raise SchemaError(f"{path}: {error}") from error
+    print(f"reference: {args.reference}\nresult: {path}\nmachine: {host}")
+    _report(comparison, languages, _use_color(args.color))
+    return 1 if comparison.failed else 0
+
+
+def _accept(args: argparse.Namespace) -> int:
+    if fld.is_folder(args.reference):
+        new = [
+            path
+            for path in fld.new_files(args.reference)
+            if args.filter in path.relative_to(args.reference).as_posix()
+        ]
+    elif args.filter:
+        raise SchemaError("--filter needs a folder")
+    else:
+        new = [p for p in [_new_file(args.reference)] if p.exists()]
+    for path in new:
+        path.replace(path.with_name(path.name.removesuffix(fld.NEW) + ".json"))
+    print(f"accepted {len(new)} file(s)")
+    return 0
+
+
 def _compare(args: argparse.Namespace) -> int:
+    if fld.is_folder(args.reference):
+        return _compare_folder(args)
     reference = _read_reference(args.reference)
     path = args.result or _new_file(args.reference)
     if args.result is None and not path.exists():
@@ -283,9 +345,12 @@ def _run(args: argparse.Namespace) -> int:
             raise SchemaError("--export-json names the reference")
         # A run that fails must not leave the outcome of another.
         args.export_json.unlink(missing_ok=True)
-    reference: Json | None = None
-    if args.reference.exists():
-        reference = _read_reference(args.reference)
+    folder = fld.is_folder(args.reference)
+    saved: Json | None = None
+    if folder:
+        saved = fld.read(args.reference) or None
+    elif args.reference.exists():
+        saved = _read_reference(args.reference)
 
     host = args.host or host_name()
     print(f"machine: {host}", flush=True)
@@ -294,7 +359,10 @@ def _run(args: argparse.Namespace) -> int:
 
     results: list[Json] = []
     broken = False
-    suite = reference["suite"] if reference else None
+    suite: str | None = None
+    if saved:
+        first: Json = next(iter(saved.values())) if folder else saved
+        suite = first["suite"]
     for language, command in args.runner:
         try:
             result = _run_harness(language, command, suite, args)
@@ -305,14 +373,21 @@ def _run(args: argparse.Namespace) -> int:
             suite = result["suite"]
             results.append(result)
 
-    if reference is None:
+    if saved is None:
         print(f"note: {args.reference} does not exist yet")
-        reference = cmp.new_reference(suite or "")
+        saved = {} if folder else cmp.new_reference(suite or "")
+    reference: Json = saved
     if args.filter and not broken and not any(r["cases"] for r in results):
         raise SchemaError(f"no case name contains {args.filter!r}")
-    comparison = cmp.compare(reference, results, host, args.filter)
+
+    def compare() -> Comparison:
+        if folder:
+            return fld.compare(args.reference, reference, results, host, args.filter)
+        return cmp.compare(reference, results, host, args.filter)
+
+    comparison = compare()
     if not broken and args.retries > 0 and _measure_again(comparison, results, args):
-        comparison = cmp.compare(reference, results, host, args.filter)
+        comparison = compare()
     _report(comparison, languages, _use_color(args.color))
     if args.export_json and not broken:
         outcome = cmp.report(comparison, results, host, args.filter)
@@ -320,6 +395,20 @@ def _run(args: argparse.Namespace) -> int:
     if broken:
         print("A runner failed: no new reference was written.", file=sys.stderr)
         return 2
+
+    if folder:
+        if args.output is None and not args.filter:
+            fld.remove_new(args.reference, [r["language"] for r in results])
+        written = fld.write_new(
+            args.reference, reference, comparison, results, args.output
+        )
+        if written:
+            print(
+                f"New values: {len(written)} file(s) in {args.output or args.reference}"
+            )
+        if written and args.output is None:
+            print(f"To accept them: xbench accept {args.reference}")
+        return 1 if comparison.failed else 0
 
     output = args.output or _new_file(args.reference)
     if comparison.updated != reference:
@@ -337,7 +426,8 @@ def main(argv: list[str] | None = None) -> int:
         print((Path(__file__).parent / "cmake").as_posix())
         return 0
     try:
-        return _compare(args) if args.command == "compare" else _run(args)
+        command = {"run": _run, "compare": _compare, "accept": _accept}[args.command]
+        return command(args)
     except SchemaError as error:
         print(f"xbench: {error}", file=sys.stderr)
         return 2

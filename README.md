@@ -1,8 +1,9 @@
 # XBench
 
 Checks the **values** and the **speed** of a C++ library and of its language bindings
-against one JSON reference file. Within tolerance, the run is green. Otherwise it lists
-every difference and writes a new JSON file with the new values, ready to accept.
+against a JSON reference, in one file or in one per case and language. Within tolerance, the
+run is green. Otherwise it lists every difference and writes the new values as JSON, ready to
+accept.
 
 It works with C++, the C ABI, Python, Java, C# and Excel add-ins, and fits libraries
 bound with [XBind](https://github.com/KhwarizmiAnalytix/XBind).
@@ -178,6 +179,39 @@ Leave out `XBind_DIR` and `DISCOUNTING_LANGUAGES` to run C++ alone.
   9% between runs on a busy Apple M4 Pro laptop. For a C++ case on a quiet machine, set
   `"speed": 0.05`. Run your suite a few times before you choose.
 - `languages` records who runs a case, so that a binding that loses one fails.
+
+### One file per case and language
+
+Name a folder instead of a `.json` file, `--reference reference/curves`, and each case of each
+language has a file of its own, `reference/curves/cpp/df_5y.json`:
+
+```json
+{
+  "schema": 1,
+  "suite": "curves",
+  "case": "df_5y",
+  "language": "cpp",
+  "tolerance": {"absolute": 1e-15, "relative": 1e-12, "speed": 0.1},
+  "value": 0.8607079764250578,
+  "speed": {
+    "Apple M4 Pro, Darwin arm64": {"environment": "clang 23.1.7", "cpu_time_ns": 2.19753}
+  }
+}
+```
+
+A `/` in the name of a case makes a subfolder. Each language is compared with its own value. A run
+writes `df_5y.new.json` beside each file that differs, and only there. When a case is gone on
+purpose, delete its file. `xbench compare` and `REFERENCE` in CMake take the folder too.
+
+### Accept new values
+
+```bash
+xbench compare reference/curves     # what is about to change
+xbench accept reference/curves      # put every .new.json file in place
+```
+
+`xbench accept` does the same for a single file. For a folder, `--filter python/` accepts only
+the files whose path contains that text.
 
 ## What counts as a difference
 
