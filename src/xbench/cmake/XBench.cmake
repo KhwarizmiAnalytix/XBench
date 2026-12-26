@@ -118,9 +118,13 @@ function(xbench_add_suite name)
   endif()
 
   get_filename_component(_reference "${XBN_REFERENCE}" ABSOLUTE)
-  add_test(NAME ${name}.xbench
-           COMMAND "${Python3_EXECUTABLE}" -m xbench run --color always
-                   --reference "${_reference}" ${_runners} ${XBN_ARGS}
+  _xbench_flags(_flags)
+  add_test(
+    NAME ${name}.xbench
+    COMMAND
+      "${Python3_EXECUTABLE}" -m xbench run --color always --reference
+      "${_reference}" ${_runners} --context "build_type=$<CONFIG>" --context
+      "cxx_flags=${_flags}" ${XBN_ARGS}
   )
   set_tests_properties(
     ${name}.xbench PROPERTIES LABELS benchmark RUN_SERIAL ON
@@ -128,6 +132,20 @@ function(xbench_add_suite name)
   )
   list(JOIN _languages ", " _text)
   message("  Benchmark suite     : ${name}.xbench (${_text})")
+endfunction()
+
+# The flags of every C++ target in the configuration that is tested. The ones
+# with a path are left out: they say more about the machine than the speed.
+function(_xbench_flags out_var)
+  set(_flags "${CMAKE_CXX_FLAGS}")
+  foreach(_config IN LISTS CMAKE_BUILD_TYPE CMAKE_CONFIGURATION_TYPES)
+    string(TOUPPER "${_config}" _upper)
+    string(APPEND _flags
+           "$<$<CONFIG:${_config}>: ${CMAKE_CXX_FLAGS_${_upper}}>"
+    )
+  endforeach()
+  string(REGEX REPLACE "(^| )[^ >]+[/\\][^ >]*" "" _flags "${_flags}")
+  set(${out_var} "${_flags}" PARENT_SCOPE)
 endfunction()
 
 # Compiles the Java harness and the sources with the build.

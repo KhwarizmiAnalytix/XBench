@@ -9,47 +9,32 @@ xbench accept curves.json
 xbench cmake-dir
 
 Exit status of run and compare: 0 when nothing is outside tolerance, 1 when something
-is, 2 when a runner or a file cannot be used.
+is, 2 when a runner or a file cannot be used. accept: 0, or 2 when it accepted nothing.
 """
 
 from __future__ import annotations
 
 import argparse
-import json
 import os
-import platform
 import shlex
-import statistics
 import subprocess
 import sys
 import tempfile
+from collections.abc import Iterable, Mapping
 from pathlib import Path
+from typing import Any
 
-from xbench import compare as cmp, folder as fld
-from xbench.compare import Comparison, Json, SchemaError, Status
-
-RED, GREEN, YELLOW = "31", "32", "33"
-STYLE = {
-    Status.PASS: ("PASS", GREEN),
-    Status.NEW: ("NEW ", YELLOW),
-    Status.FAIL: ("FAIL", RED),
-}
-
-
-def host_name() -> str:
-    """The processor and the system: speeds are only compared between equal ones."""
-    cpu = ""
-    if sys.platform == "darwin":
-        command = ["/usr/sbin/sysctl", "-n", "machdep.cpu.brand_string"]
-        cpu = subprocess.run(command, capture_output=True, text=True).stdout.strip()
-    elif sys.platform == "win32":
-        cpu = os.environ.get("PROCESSOR_IDENTIFIER", "")
-    elif Path("/proc/cpuinfo").exists():
-        for line in Path("/proc/cpuinfo").read_text(encoding="utf-8").splitlines():
-            if line.startswith("model name"):
-                cpu = line.partition(":")[2].strip()
-                break
-    return f"{cpu or 'unknown processor'}, {platform.system()} {platform.machine()}"
+from xbench import (
+    accept as acc,
+    compare as cmp,
+    folder as fld,
+    provenance,
+    report,
+    schema,
+)
+from xbench.compare import Comparison, Run, Status
+from xbench.report import Outcome
+from xbench.schema import Json, SchemaError
 
 
 def _runner(text: str) -> tuple[str, list[str]]:
@@ -58,6 +43,23 @@ def _runner(text: str) -> tuple[str, list[str]]:
     if not language or not separator or not words:
         raise argparse.ArgumentTypeError(f"{text!r} is not LANGUAGE=COMMAND")
     return language, words
+
+
+def _named_text(text: str) -> tuple[str, str]:
+    name, separator, value = text.partition("=")
+    if not name or not separator:
+        raise argparse.ArgumentTypeError(f"{text!r} is not NAME=TEXT")
+    return name, value.strip()
+
+
+def _tolerance(text: str) -> tuple[str, float]:
+    name, value = _named_text(text)
+    try:
+        limit = float(value)
+        schema.check_tolerance({name: limit}, "", complete=False)
+    except (ValueError, SchemaError) as error:
+        raise argparse.ArgumentTypeError(str(error).removeprefix(": ")) from error
+    return name, limit
 
 
 def _positive(text: str) -> int:
@@ -106,6 +108,23 @@ def _parser() -> argparse.ArgumentParser:
         help="also write the outcome as JSON, for xbench compare and other tools",
     )
     run.add_argument("--host", help="machine name of the speeds (default: detected)")
+    run.add_argument(
+        "--context",
+        type=_named_text,
+        action="append",
+        default=[],
+        metavar="NAME=TEXT",
+        help="what else the speeds depend on, such as threads=8; repeat for more",
+    )
+    run.add_argument(
+        "--tolerance",
+        type=_tolerance,
+        action="append",
+        default=[],
+        metavar="NAME=NUMBER",
+        help="a tolerance for the cases that have no reference yet, such as "
+        "real_time=0.2; repeat for more",
+    )
     run.add_argument("--values-only", action="store_true", help="measure no speed")
     run.add_argument("--repetitions", type=_positive, default=5)
     run.add_argument(
@@ -134,6 +153,27 @@ def _parser() -> argparse.ArgumentParser:
     )
     for command in (run, compare):
         command.add_argument(
+            "--fail-on-improvement",
+            action="store_true",
+            help="fail when a speed is better than its tolerance too",
+        )
+        command.add_argument(
+            "--fail-on-unstable",
+            action="store_true",
+            help="fail when a speed differs, but varies too much to tell",
+        )
+        command.add_argument(
+            "--junit",
+            type=Path,
+            metavar="FILE",
+            help="also write the outcome as JUnit XML, for the test page of CI",
+        )
+        command.add_argument(
+            "--github",
+            action="store_true",
+            help="in GitHub Actions, annotate failures and write the job summary",
+        )
+        command.add_argument(
             "--color", choices=("auto", "always", "never"), default="auto"
         )
     accept = commands.add_parser("accept", help="put the new files in place")
@@ -143,6 +183,11 @@ def _parser() -> argparse.ArgumentParser:
         default="",
         metavar="TEXT",
         help="of a folder, only the cases whose file name contains TEXT",
+    )
+    accept.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="check the new files and list them, but change nothing",
     )
     commands.add_parser("cmake-dir", help="print the value for XBench_DIR")
     return parser
@@ -167,8 +212,10 @@ def _run_harness(
             raise SchemaError(f"the runner exited with status {status}")
         if not output.exists():
             raise SchemaError("the runner wrote no result")
-        data = json.loads(output.read_text(encoding="utf-8"))
-        return cmp.check_result(data, language, suite)
+        result = schema.check_result(schema.read_json(output), language, suite)
+    given = {name: text for name, text in args.context if text}
+    result["context"] = {**result.get("context", {}), **given}
+    return result
 
 
 def _measure_again(
@@ -182,80 +229,37 @@ def _measure_again(
     unsettled = {
         c.language
         for c in comparison.checks
-        if c.kind == "speed" and c.status is not Status.PASS
+        if c.kind != "value" and c.status is not Status.PASS
     }
     commands = dict(args.runner)
-    for result in results:
+    for i, result in enumerate(results):
         language = result["language"]
-        if language not in unsettled:
-            continue
-        print(f"measuring {language} again", flush=True)
-        runs = [result]
-        for _ in range(args.retries):
-            runs.append(
-                _run_harness(language, commands[language], result["suite"], args)
-            )
-        for name, case in result["cases"].items():
-            case["samples_ns"] = [
-                statistics.median(run["cases"][name]["samples_ns"]) for run in runs
-            ]
+        if language in unsettled:
+            print(f"measuring {language} again", flush=True)
+            runs = [result]
+            for _ in range(args.retries):
+                command, suite = commands[language], result["suite"]
+                runs.append(_run_harness(language, command, suite, args))
+            results[i] = cmp.combine(runs)
     return bool(unsettled)
 
 
-def _print_ratios(comparison: Comparison, languages: list[str]) -> None:
-    """What each binding costs: its times relative to those of the first runner."""
-    baseline, *others = languages
-    ratios = cmp.speed_ratios(comparison.checks, baseline)
-    others = [o for o in others if any(o in row for row in ratios.values())]
-    if not others:
-        return
-    title = f"time / {baseline}"
-    width = max(len(title), *map(len, ratios))
-    print("  ".join([f"{title:{width}}", *(f"{o:>8}" for o in others)]))
-    for case, row in sorted(ratios.items()):
-        cells = [f"{row[o]:.2f}x" if o in row else "-" for o in others]
-        print("  ".join([f"{case:{width}}", *(f"{cell:>8}" for cell in cells)]))
+def _strict(args: argparse.Namespace) -> frozenset[Status]:
+    """What fails the run besides FAIL."""
+    choices = {
+        Status.IMPROVED: args.fail_on_improvement,
+        Status.UNSTABLE: args.fail_on_unstable,
+    }
+    return frozenset(status for status, chosen in choices.items() if chosen)
 
 
-def _report(comparison: Comparison, languages: list[str], color: bool) -> None:
-    def paint(text: str, code: str) -> str:
-        return f"\033[{code}m{text}\033[0m" if color else text
-
-    checks = sorted(comparison.checks, key=lambda c: c.case)
-    case_width = max((len(c.case) for c in checks), default=0)
-    language_width = max((len(c.language) for c in checks), default=0)
-    for c in checks:
-        word, code = STYLE[c.status]
-        print(
-            f"{paint(word, code)}  {c.case:{case_width}}  "
-            f"{c.language:{language_width}}  {c.kind}  {c.summary}"
-        )
-        for diff in c.diffs:
-            print(f"        {paint(diff, code)}")
-    _print_ratios(comparison, languages)
-    for note in comparison.notes:
-        print(paint(f"note: {note}", YELLOW))
-    failed = [c for c in checks if c.status is Status.FAIL]
-    new = sum(c.status is Status.NEW for c in checks)
-    if failed:
-        values = sum(c.kind == "value" for c in failed)
-        text = f"FAIL: {values} value(s) and {len(failed) - values} speed(s) differ"
-        print(paint(f"{text}, of {len(checks)} checks", RED))
-    else:
-        text = f"PASS: {len(checks) - new} checks within tolerance"
-        print(paint(text + (f", {new} new" if new else ""), GREEN))
-
-
-def _write_json(path: Path, data: Json) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    text = json.dumps(data, indent=2, ensure_ascii=False)
-    path.write_text(text + "\n", encoding="utf-8")
-
-
-def _use_color(choice: str) -> bool:
-    return choice == "always" or (
-        choice == "auto" and sys.stdout.isatty() and "NO_COLOR" not in os.environ
-    )
+def _tell(outcome: Outcome, args: argparse.Namespace) -> None:
+    report.show(outcome, report.use_color(args.color))
+    if args.junit:
+        args.junit.parent.mkdir(parents=True, exist_ok=True)
+        args.junit.write_text(report.as_junit(outcome), encoding="utf-8")
+    if args.github:
+        report.tell_github(outcome)
 
 
 def _new_file(reference: Path) -> Path:
@@ -264,36 +268,66 @@ def _new_file(reference: Path) -> Path:
 
 def _read_reference(path: Path) -> Json:
     try:
-        return cmp.check_reference(json.loads(path.read_text(encoding="utf-8")))
-    except (SchemaError, json.JSONDecodeError, OSError) as error:
+        return schema.check_reference(schema.read_json(path))
+    except SchemaError as error:
         raise SchemaError(f"{path}: {error}") from error
 
 
-def _compare_folder(args: argparse.Namespace) -> int:
-    references = fld.read(args.reference)
-    if not references:
+def _is_in(path: Path, place: Path) -> bool:
+    """Whether ``path`` is ``place`` or in it, also when the two are spelled apart."""
+    path, place = path.resolve(), place.resolve()
+    around = (path, *path.parents)
+    return place in around or (
+        place.exists() and any(p.exists() and p.samefile(place) for p in around)
+    )
+
+
+def _protect(files: Mapping[str, Path | None], places: Mapping[str, Path]) -> None:
+    """Refuse ``files``, by option, that would write over ``places``, by what it is."""
+    for option, path in files.items():
+        for what, place in places.items():
+            if path and _is_in(path, place):
+                raise SchemaError(f"{option} {path} would write {what}")
+
+
+def _compare(args: argparse.Namespace) -> int:
+    folder = fld.is_folder(args.reference)
+    references = fld.read(args.reference) if folder else _read_reference(args.reference)
+    if folder and not references:
         raise SchemaError(f"{args.reference}: holds no reference")
-    path = args.result or args.reference
-    if args.result is None and not fld.new_files(path):
+    new = fld.new_files(args.reference) if folder else [_new_file(args.reference)]
+    path = args.result or (args.reference if folder else new[0])
+    if args.result is None and not (new and new[0].exists()):
         raise SchemaError(
-            f"{path} holds no {fld.NEW} file: xbench run writes one when a case "
-            "differs. Name the result to compare"
+            f"{path} holds no {fld.NEW} file: xbench run writes one when a case differs"
+            if folder
+            else f"{path} does not exist: xbench run writes it when something differs"
         )
+    _protect(
+        {"--junit": args.junit},
+        {"into the reference": args.reference, "over the result": path},
+    )
+    host, strict = provenance.host_name(), _strict(args)
     try:
-        saved = (
-            fld.read(path, with_new=args.result is None)
-            if path.is_dir()
-            else json.loads(path.read_text(encoding="utf-8"))
-        )
-        if not path.is_dir() and not (isinstance(saved, dict) and "results" in saved):
+        saved: Any
+        if path.is_dir():
+            saved = fld.read(path, new if args.result is None else ())
+        else:
+            saved = schema.read_json(path)
+        if not folder:
+            comparison, results, run = cmp.compare_saved(
+                references, saved, args.host, host, strict
+            )
+        elif path.is_dir() or (isinstance(saved, dict) and "results" in saved):
+            comparison, results, run = fld.compare_saved(
+                args.reference, references, saved, args.host, host, strict
+            )
+        else:
             raise SchemaError("neither a folder nor a report of --export-json")
-        comparison, languages, host = fld.compare_saved(
-            references, saved, args.host, host_name()
-        )
-    except (SchemaError, json.JSONDecodeError, OSError) as error:
+    except SchemaError as error:
         raise SchemaError(f"{path}: {error}") from error
-    print(f"reference: {args.reference}\nresult: {path}\nmachine: {host}")
-    _report(comparison, languages, _use_color(args.color))
+    print(f"reference: {args.reference}\nresult: {path}\nmachine: {run.host}")
+    _tell(Outcome(results[0]["suite"], comparison, results, run), args)
     return 1 if comparison.failed else 0
 
 
@@ -308,57 +342,58 @@ def _accept(args: argparse.Namespace) -> int:
         raise SchemaError("--filter needs a folder")
     else:
         new = [p for p in [_new_file(args.reference)] if p.exists()]
-    for path in new:
-        path.replace(path.with_name(path.name.removesuffix(fld.NEW) + ".json"))
+    notes = acc.older_than_reference(new)
+    if fld.is_folder(args.reference):
+        acc.check_folder(new, args.reference)
+    else:
+        for path in new:
+            notes += acc.check_file(path, args.reference)
+    for note in [*notes, *acc.from_several_runs(new)]:
+        print(f"note: {note}")
+    if args.dry_run:
+        for path in new:
+            print(path)
+        print(f"{len(new)} file(s) can be accepted; nothing was changed")
+        return 0
+    acc.put_in_place(new)
     print(f"accepted {len(new)} file(s)")
     return 0
-
-
-def _compare(args: argparse.Namespace) -> int:
-    if fld.is_folder(args.reference):
-        return _compare_folder(args)
-    reference = _read_reference(args.reference)
-    path = args.result or _new_file(args.reference)
-    if args.result is None and not path.exists():
-        raise SchemaError(
-            f"{path} does not exist: xbench run writes it when something differs. "
-            "Name the result to compare"
-        )
-    try:
-        saved = json.loads(path.read_text(encoding="utf-8"))
-        comparison, languages, host = cmp.compare_saved(
-            reference, saved, args.host, host_name()
-        )
-    except (SchemaError, json.JSONDecodeError, OSError) as error:
-        raise SchemaError(f"{path}: {error}") from error
-    print(f"reference: {args.reference}\nresult: {path}\nmachine: {host}")
-    _report(comparison, languages, _use_color(args.color))
-    return 1 if comparison.failed else 0
 
 
 def _run(args: argparse.Namespace) -> int:
     languages = [language for language, _ in args.runner]
     if len(set(languages)) != len(languages):
         raise SchemaError("a language has two runners")
-    if args.export_json:
-        if args.export_json.resolve() == args.reference.resolve():
-            raise SchemaError("--export-json names the reference")
-        # A run that fails must not leave the outcome of another.
-        args.export_json.unlink(missing_ok=True)
     folder = fld.is_folder(args.reference)
+    if folder and args.output and args.output.resolve() == args.reference.resolve():
+        args.output = None  # where the new files go anyway
+    exports = {"--export-json": args.export_json, "--junit": args.junit}
+    into = {"into the reference": args.reference}
+    _protect({"--output": args.output, **exports}, into)
+    if not folder:
+        output = args.output or _new_file(args.reference)
+        _protect(exports, {"over the new values": output})
+    if args.export_json:
+        _protect({"--junit": args.junit}, {"over --export-json": args.export_json})
+    for path in exports.values():
+        if path:  # a run that fails must not leave the outcome of another
+            path.unlink(missing_ok=True)
     saved: Json | None = None
     if folder:
         saved = fld.read(args.reference) or None
     elif args.reference.exists():
         saved = _read_reference(args.reference)
 
-    host = args.host or host_name()
+    host = args.host or provenance.host_name()
+    context = provenance.context(host, args.reference)
+    recorded, tolerance = provenance.recorded(context), dict(args.tolerance)
+    run = Run(host, args.filter, recorded, _strict(args), tolerance)
     print(f"machine: {host}", flush=True)
     if args.filter:
         print(f"filter: only cases whose name contains {args.filter!r}", flush=True)
 
     results: list[Json] = []
-    broken = False
+    errors: dict[str, str] = {}
     suite: str | None = None
     if saved:
         first: Json = next(iter(saved.values())) if folder else saved
@@ -366,58 +401,92 @@ def _run(args: argparse.Namespace) -> int:
     for language, command in args.runner:
         try:
             result = _run_harness(language, command, suite, args)
-        except (SchemaError, json.JSONDecodeError, OSError) as error:
+        except (SchemaError, OSError) as error:
             print(f"xbench: {language}: {error}", file=sys.stderr)
-            broken = True
+            errors[language] = str(error)
         else:
             suite = result["suite"]
             results.append(result)
 
     if saved is None:
         print(f"note: {args.reference} does not exist yet")
-        saved = {} if folder else cmp.new_reference(suite or "")
+        saved = {} if folder else schema.new_reference(suite or "")
     reference: Json = saved
-    if args.filter and not broken and not any(r["cases"] for r in results):
+    if args.filter and not errors and not any(r["cases"] for r in results):
         raise SchemaError(f"no case name contains {args.filter!r}")
 
     def compare() -> Comparison:
         if folder:
-            return fld.compare(args.reference, reference, results, host, args.filter)
-        return cmp.compare(reference, results, host, args.filter)
+            return fld.compare(args.reference, reference, results, run)
+        return cmp.compare(reference, results, run)
 
     comparison = compare()
-    if not broken and args.retries > 0 and _measure_again(comparison, results, args):
+    if not errors and args.retries > 0 and _measure_again(comparison, results, args):
         comparison = compare()
-    _report(comparison, languages, _use_color(args.color))
-    if args.export_json and not broken:
-        outcome = cmp.report(comparison, results, host, args.filter)
-        _write_json(args.export_json, outcome)
-    if broken:
+    outcome = Outcome(suite or "", comparison, results, run, context, errors)
+    _tell(outcome, args)
+    if errors:
         print("A runner failed: no new reference was written.", file=sys.stderr)
         return 2
-
+    if args.export_json:
+        schema.write_json(args.export_json, report.as_json(outcome))
     if folder:
-        if args.output is None and not args.filter:
-            fld.remove_new(args.reference, [r["language"] for r in results])
-        written = fld.write_new(
-            args.reference, reference, comparison, results, args.output
-        )
-        if written:
-            print(
-                f"New values: {len(written)} file(s) in {args.output or args.reference}"
-            )
-        if written and args.output is None:
-            print(f"To accept them: xbench accept {args.reference}")
-        return 1 if comparison.failed else 0
-
-    output = args.output or _new_file(args.reference)
-    if comparison.updated != reference:
-        _write_json(output, comparison.updated)
-        print(f"New values: {output}")
-        print(f"To accept them, move that file over {args.reference}")
-    elif args.output is None and not args.filter:
-        output.unlink(missing_ok=True)  # left by an earlier run, now out of date
+        _write_new_files(args, comparison, results, host)
+    else:
+        _write_new_file(args, reference, comparison)
     return 1 if comparison.failed else 0
+
+
+def _write_new_files(
+    args: argparse.Namespace, comparison: Comparison, results: Iterable[Json], host: str
+) -> None:
+    folder = args.output or args.reference
+    if args.output is None:
+        ran = [result["language"] for result in results]
+        fld.remove_new(folder, ran, args.filter)
+    if written := fld.write_new(folder, comparison, results, host):
+        print(f"New values: {len(written)} file(s) in {folder}")
+        if args.output is None:
+            print(f"To accept them: xbench accept {args.reference}")
+
+
+def _write_new_file(
+    args: argparse.Namespace, reference: Json, comparison: Comparison
+) -> None:
+    output = args.output or _new_file(args.reference)
+    if args.filter and args.output is None and output.exists():
+        _update_new_file(output, reference, comparison, args.filter)
+    elif comparison.changed:
+        schema.write_json(output, comparison.updated)
+    elif args.output is None:
+        output.unlink(missing_ok=True)  # left by an earlier run, now out of date
+    if comparison.changed:
+        print(f"New values: {output}")
+        print(f"To accept them: xbench accept {args.reference}")
+
+
+def _update_new_file(
+    path: Path, reference: Json, comparison: Comparison, case_filter: str
+) -> None:
+    """Bring the new file of an earlier run up to date with a run of some cases."""
+    try:
+        candidate = schema.check_reference(schema.read_json(path))
+        if candidate["suite"] != reference["suite"]:
+            raise SchemaError(f"holds suite {candidate['suite']!r}")
+    except SchemaError as error:
+        if comparison.changed:
+            schema.write_json(path, comparison.updated)
+        else:
+            print(f"note: {path} cannot be accepted: {error}")
+        return
+    merged = cmp.keep_other_cases(candidate, comparison.updated, case_filter)
+    if schema.same_json(merged, reference):
+        path.unlink()
+        return
+    # Its other cases are as old as before: `xbench accept` warns by the time.
+    times = path.stat()
+    schema.write_json(path, merged)
+    os.utime(path, ns=(times.st_atime_ns, times.st_mtime_ns))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -428,6 +497,6 @@ def main(argv: list[str] | None = None) -> int:
     try:
         command = {"run": _run, "compare": _compare, "accept": _accept}[args.command]
         return command(args)
-    except SchemaError as error:
+    except (SchemaError, OSError) as error:
         print(f"xbench: {error}", file=sys.stderr)
         return 2

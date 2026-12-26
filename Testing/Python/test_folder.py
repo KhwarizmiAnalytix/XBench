@@ -6,15 +6,18 @@
 from __future__ import annotations
 
 import json
+import os
+import re
 import sys
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from xbench import provenance, schema
 from xbench.cli import main
-from xbench.compare import SchemaError
 from xbench.folder import case_path
+from xbench.schema import new_reference, SchemaError
 
 # Writes the cases of argv[2], name -> [value, nanoseconds], that the filter leaves.
 PROGRAM = """
@@ -63,6 +66,10 @@ class Bench:
     def read(self, name: str) -> Any:
         return json.loads((self.reference / name).read_text(encoding="utf-8"))
 
+    def change(self, name: str, **fields: Any) -> None:
+        data = {**self.read(name), **fields}
+        (self.reference / name).write_text(json.dumps(data), encoding="utf-8")
+
 
 @pytest.fixture
 def bench(tmp_path: Path) -> Bench:
@@ -86,7 +93,10 @@ def test_a_file_per_case_and_language(
     assert bench.files() == [f"{name}.new.json" for name in names]
     bench.accept()
     assert bench.files() == [f"{name}.json" for name in names]
-    assert bench.read("python/day/A.json") == {
+    data = bench.read("python/day/A.json")
+    runs_of = [data.pop("recorded"), data["speed"]["m"].pop("recorded")]
+    assert all(re.fullmatch(r"\d{4}-\d\d-\d\dT[\d:]{8}Z", run) for run in runs_of)
+    assert data == {
         "schema": 1,
         "suite": "s",
         "case": "day/A",
@@ -107,25 +117,48 @@ def test_only_the_file_that_differs_is_written(accepted: Bench) -> None:
     new = [f for f in accepted.files() if f.endswith(".new.json")]
     assert new == ["cpp/day/B.new.json"]
     assert accepted.read(new[0])["value"] == [1, 3]
-    # The next run that agrees removes it; one of some cases does not.
+    # The next run of the case that agrees removes it; one of other cases does not.
     assert accepted({"cpp": CASES}, "--filter", "A") == 0
     assert "cpp/day/B.new.json" in accepted.files()
-    assert accepted({"cpp": CASES}) == 0
+    assert accepted({"cpp": CASES}, "--filter", "B") == 0
     assert "cpp/day/B.new.json" not in accepted.files()
 
 
-def test_each_language_has_its_own_value(accepted: Bench) -> None:
-    assert accepted({"cpp": CASES, "python": {"day/A": (1.6, 900.0)}}) == 1
+def test_languages_must_agree(
+    accepted: Bench, capsys: pytest.CaptureFixture[str]
+) -> None:
+    other = {"cpp": CASES, "python": {"day/A": (1.6, 900.0)}}
+    assert accepted(other) == 1
     accepted.accept()
-    assert accepted({"cpp": CASES, "python": {"day/A": (1.6, 900.0)}}) == 0
     assert accepted.read("cpp/day/A.json")["value"] == 1.5
+    # Each matches its own reference now, but the binding still changes the value.
+    capsys.readouterr()
+    assert accepted(other) == 1
+    out = capsys.readouterr().out
+    assert "differs from cpp in this run" in out
+    assert "value: cpp 1.5, got 1.6, difference 0.1" in out
+    assert "New values" not in out  # there is nothing to accept
+    assert accepted({"python": other["python"]}) == 0
+    capsys.readouterr()
+    assert main(["compare", str(accepted.reference), str(accepted.reference)]) == 1
+    assert "value: cpp 1.5, got 1.6" in capsys.readouterr().out
+    accepted.change("python/day/A.json", independent=True)
+    assert accepted(other) == 0
+
+
+def test_a_binding_has_its_own_tolerance(accepted: Bench) -> None:
+    near = {"cpp": CASES, "python": {"day/A": (1.5 + 1e-9, 900.0)}}
+    assert accepted(near) == 1
+    accepted.accept()
+    assert accepted(near) == 1
+    tolerance = {**accepted.read("python/day/A.json")["tolerance"], "relative": 1e-6}
+    accepted.change("python/day/A.json", tolerance=tolerance)
+    assert accepted(near) == 0
 
 
 def test_a_file_has_its_own_tolerance(accepted: Bench) -> None:
-    path = accepted.reference / "cpp/day/A.json"
-    data = accepted.read("cpp/day/A.json")
-    data["tolerance"]["absolute"] = 0.2
-    path.write_text(json.dumps(data), encoding="utf-8")
+    tolerance = {**accepted.read("cpp/day/A.json")["tolerance"], "absolute": 0.2}
+    accepted.change("cpp/day/A.json", tolerance=tolerance)
     assert accepted({"cpp": {**CASES, "day/A": (1.6, 100.0)}}) == 0
     assert accepted({"cpp": {**CASES, "day/A": (1.6, 150.0)}}) == 1
     new = accepted.read("cpp/day/A.new.json")
@@ -156,14 +189,16 @@ def test_compare(accepted: Bench, capsys: pytest.CaptureFixture[str]) -> None:
     report = str(accepted.folder / "report.json")
     accepted({"cpp": {**CASES, "day/A": (1.7, 100.0)}}, "--export-json", report)
     capsys.readouterr()
-    for result in ([], [report]):
+    # The folder also has the value of python, which did not run.
+    for result, count in ([], 2), ([report], 1):
         assert main(["compare", reference, *result, "--host", "m"]) == 1
         out = capsys.readouterr().out
         assert "machine: m" in out
         assert "value: reference 1.5, got 1.7" in out
-        assert "FAIL: 1 value(s) and 0 speed(s) differ" in out
-    accepted.accept()
+        assert f"FAIL: {count} value(s) and 0 speed(s) differ" in out
     assert main(["compare", reference, reference]) == 0
+    accepted.accept()
+    assert main(["compare", reference, reference]) == 1
 
 
 def test_a_bad_file_is_refused(
@@ -187,6 +222,246 @@ def test_file_names(bench: Bench) -> None:
 
 
 def test_accept_a_single_file(tmp_path: Path) -> None:
-    (tmp_path / "s.new.json").write_text("{}", encoding="utf-8")
+    new = tmp_path / "s.new.json"
+    new.write_text(json.dumps(new_reference("s")), encoding="utf-8")
     assert main(["accept", str(tmp_path / "s.json")]) == 0
-    assert (tmp_path / "s.json").exists()
+    assert (tmp_path / "s.json").exists() and not new.exists()
+
+
+CHANGED: Cases = {"day/A": (2.5, 100.0), "day/B": ([1, 3], 200.0)}
+ORIGINAL = ["cpp/day/A.json", "cpp/day/B.json", "python/day/A.json"]
+
+
+def contents(bench: Bench) -> dict[str, str]:
+    root = bench.reference
+    return {name: (root / name).read_text(encoding="utf-8") for name in bench.files()}
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "{",
+        {"value": float("nan")},
+        {"suite": "other"},
+        {"language": "java"},
+        {"case": "day/A"},
+        {"speed": []},
+    ],
+)
+def test_accept_changes_nothing_when_a_new_file_is_bad(
+    accepted: Bench, change: Any, capsys: pytest.CaptureFixture[str]
+) -> None:
+    accepted({"cpp": CHANGED})
+    path = accepted.reference / "cpp/day/B.new.json"
+    if not isinstance(change, str):
+        change = json.dumps({**accepted.read("cpp/day/B.new.json"), **change})
+    path.write_text(change, encoding="utf-8")
+    before = contents(accepted)
+    for options in ([], ["--dry-run"]):
+        assert main(["accept", str(accepted.reference), *options]) == 2
+        assert str(accepted.reference) in capsys.readouterr().err
+        assert contents(accepted) == before
+    # The good one can still be accepted alone.
+    accepted.accept("--filter", "day/A")
+    assert accepted.read("cpp/day/A.json")["value"] == 2.5
+
+
+def test_accept_dry_run(accepted: Bench, capsys: pytest.CaptureFixture[str]) -> None:
+    accepted({"cpp": CHANGED})
+    before = contents(accepted)
+    capsys.readouterr()
+    accepted.accept("--dry-run")
+    out = capsys.readouterr().out
+    assert str(Path("cpp/day/A.new.json")) in out
+    assert "2 file(s) can be accepted; nothing was changed" in out
+    assert contents(accepted) == before
+
+
+def test_accept_moves_every_file_back_when_one_fails(
+    accepted: Bench,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # day/C has no reference yet, and is moved before the one that fails.
+    accepted({"cpp": {**CHANGED, "day/C": (3.5, 100.0), "day/D": (1, 100.0)}})
+    before = contents(accepted)
+    move = Path.replace
+
+    def fail_on_d(self: Path, target: Path) -> Path:
+        if self.name == "D.new.json":
+            raise PermissionError(13, "Permission denied", str(self))
+        return move(self, target)
+
+    monkeypatch.setattr(Path, "replace", fail_on_d)
+    assert main(["accept", str(accepted.reference)]) == 2
+    err = capsys.readouterr().err
+    assert "Permission denied" in err and "nothing was accepted" in err
+    assert contents(accepted) == before
+
+
+def test_accept_refuses_names_that_differ_in_case(
+    accepted: Bench, capsys: pytest.CaptureFixture[str]
+) -> None:
+    accepted({"cpp": {"day/a": (1.5, 100.0)}})
+    assert main(["accept", str(accepted.reference)]) == 2
+    assert "differ only in upper case" in capsys.readouterr().err
+
+
+def test_accept_warns_when_the_reference_is_newer(
+    accepted: Bench, capsys: pytest.CaptureFixture[str]
+) -> None:
+    accepted({"cpp": {**CASES, "day/A": (2.5, 100.0)}})
+    accepted.accept("--dry-run")
+    assert "note:" not in capsys.readouterr().out.splitlines()[-2]
+    new = accepted.reference / "cpp/day/A.new.json"
+    later = new.stat().st_mtime + 10
+    os.utime(accepted.reference / "cpp/day/A.json", (later, later))
+    accepted.accept("--dry-run")
+    assert f"note: {new} is older than" in capsys.readouterr().out
+
+
+def test_accept_warns_when_the_new_files_come_from_several_runs(
+    accepted: Bench,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    for run, case in enumerate(("day/A", "day/B")):
+        monkeypatch.setattr(provenance, "recorded", lambda _, run=run: f"run {run}")
+        accepted({"cpp": CHANGED}, "--filter", case)
+    capsys.readouterr()
+    accepted.accept("--dry-run", "--filter", "day/A")
+    assert "note:" not in capsys.readouterr().out
+    accepted.accept()
+    out = capsys.readouterr().out
+    assert "note: the new values come from 2 runs, from run 0 to run 1" in out
+
+
+def test_a_new_file_keeps_what_the_run_does_not_change(accepted: Bench) -> None:
+    accepted({"cpp": CASES}, "--host", "other", "--context", "threads=8")
+    accepted.accept()
+    name = "cpp/day/A.json"
+    accepted.change(name, comment="by hand", compare="norm", source="a paper")
+    before = accepted.read(name)
+    assert accepted({"cpp": {**CASES, "day/A": (1.5, 200.0)}}) == 1
+    after = accepted.read("cpp/day/A.new.json")
+    assert after["speed"]["other"] == before["speed"]["other"]
+    assert after["speed"]["m"]["cpu_time_ns"] == 200.0
+    assert after["speed"]["other"]["context"] == {"threads": "8"}
+    assert list(after) == [
+        *("schema", "suite", "case", "language", "tolerance", "compare", "source"),
+        *("value", "recorded", "speed", "comment"),
+    ]
+    for key in set(before) - {"speed"}:
+        assert after[key] == before[key]
+
+
+def test_a_lost_measure_leaves_the_file(accepted: Bench) -> None:
+    name = "cpp/day/A.json"
+    data = accepted.read(name)
+    data["speed"]["m"]["allocations"] = 3
+    tolerance = {**data["tolerance"], "allocations": 0}
+    accepted.change(name, tolerance=tolerance, speed=data["speed"])
+    assert accepted({"cpp": CASES}) == 1
+    assert "allocations" not in accepted.read("cpp/day/A.new.json")["speed"]["m"]
+    accepted.accept()
+    assert accepted({"cpp": CASES}) == 0
+
+
+def test_each_file_is_read_once(
+    accepted: Bench, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    accepted({"cpp": CASES}, "--host", "other")
+    accepted.accept()
+    paths: list[Path] = []
+    read_json = schema.read_json
+
+    def count(path: Path) -> Any:
+        paths.append(path)
+        return read_json(path)
+
+    monkeypatch.setattr(schema, "read_json", count)
+    assert accepted({"cpp": CHANGED}, "--retries", "0") == 1
+    files = [p for p in paths if accepted.reference in p.parents]
+    assert sorted(files) == sorted(accepted.reference / f for f in ORIGINAL)
+
+
+def test_no_output_among_the_references(
+    accepted: Bench, capsys: pytest.CaptureFixture[str]
+) -> None:
+    before = contents(accepted)
+    root = accepted.reference
+    for option, path in (
+        ("--export-json", root / "cpp/day/A.json"),
+        ("--export-json", root / "report.json"),
+        ("--export-json", root / "cpp/../new/report.json"),
+        ("--output", root / "cpp"),
+    ):
+        assert accepted({"cpp": CHANGED}, option, str(path)) == 2
+        assert "would write into the reference" in capsys.readouterr().err
+        assert contents(accepted) == before
+    # The folder itself is where the new files go by default.
+    assert accepted({"cpp": CHANGED}, "--output", str(root)) == 1
+    assert "cpp/day/A.new.json" in accepted.files()
+
+
+@pytest.mark.parametrize(
+    ("old", "new"), [(True, 1), (0, False), ([True], [1]), ({"x": [0]}, {"x": [False]})]
+)
+def test_a_boolean_is_not_an_integer(bench: Bench, old: Any, new: Any) -> None:
+    bench({"cpp": {"a": (old, 1.0)}})
+    bench.accept()
+    assert bench({"cpp": {"a": (new, 1.0)}}, "--values-only") == 1
+    assert json.dumps(bench.read("cpp/a.new.json")["value"]) == json.dumps(new)
+    bench.accept()
+    assert bench({"cpp": {"a": (new, 1.0)}}, "--values-only") == 0
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ({"suite": ""}, "suite must be text"),
+        ({"case": 3}, "case must be text"),
+        ({"language": None}, "language must be text"),
+        ({"value": [1.0, float("inf")]}, "value[1] is not finite"),
+        ({"tolerance": {"absolute": float("inf")}}, "tolerance absolute"),
+        ({"speed": []}, "speed must be an object"),
+        ({"speed": {"m": 3}}, "speed.m must be an object"),
+        ({"speed": {"m": {"cpu_time_ns": 1}}}, "speed.m needs environment"),
+        *(
+            (
+                {"speed": {"m": {"environment": "e", "cpu_time_ns": ns}}},
+                "speed.m.cpu_time_ns must be",
+            )
+            for ns in (0, -1.0, "1", True, float("nan"))
+        ),
+    ],
+)
+def test_a_bad_field_is_named(
+    accepted: Bench,
+    change: dict[str, Any],
+    message: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    path = accepted.reference / "cpp/day/A.json"
+    data = accepted.read("cpp/day/A.json")
+    if "tolerance" in change:
+        change = {"tolerance": {**data["tolerance"], **change["tolerance"]}}
+    path.write_text(json.dumps({**data, **change}), encoding="utf-8")
+    capsys.readouterr()
+    assert accepted({"cpp": CASES}) == 2
+    err = capsys.readouterr().err
+    assert str(path) in err and message in err
+
+
+def test_a_file_that_is_not_utf_8(accepted: Bench) -> None:
+    (accepted.reference / "cpp/day/A.json").write_bytes(b"\xff\xfe{")
+    assert accepted({"cpp": CASES}) == 2
+
+
+def test_a_file_that_cannot_be_written(
+    accepted: Bench, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (accepted.folder / "file").write_text("", encoding="utf-8")
+    output = str(accepted.folder / "file" / "new")
+    assert accepted({"cpp": CHANGED}, "--output", output) == 2
+    assert capsys.readouterr().err.startswith("xbench: ")

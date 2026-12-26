@@ -9,7 +9,8 @@ reference. `README.md` describes the behaviour.
   them together, with `Testing/{Cxx,Java,CSharp}/HarnessValues.*` and `test_harness.py`.
 - Raise `RESULT_SCHEMA`, `REFERENCE_SCHEMA` or `REPORT_SCHEMA` when the meaning of a file changes.
 - Never overwrite a reference in a run: write the `.new.json` file and let the user accept it
-  (`xbench accept`).
+  (`xbench accept`). `compare.py` records what changed in `Comparison.changed`: decide by that,
+  never by `==`, for which `True` and `1` are equal.
 - A reference is one file, or a folder with a file per language and case (`folder.py`). Keep both
   judged by `compare.py`.
 - Keep the package free of dependencies, and the harnesses to the standard library.

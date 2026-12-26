@@ -14,12 +14,14 @@
 
 #include <algorithm>
 #include <charconv>
+#include <chrono>
 #include <cmath>
 #include <concepts>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <ranges>
 #include <set>
@@ -217,6 +219,26 @@ inline std::string compiler()
     return "unknown compiler";
 #endif
 }
+
+/// The widest vector instructions that the benchmark program is compiled for.
+inline const char* simd()
+{
+#if defined(__AVX512F__)
+    return "avx512";
+#elif defined(__AVX2__)
+    return "avx2";
+#elif defined(__AVX__)
+    return "avx";
+#elif defined(__SSE2__) || defined(_M_X64)
+    return "sse2";
+#elif defined(__ARM_FEATURE_SVE)
+    return "sve";
+#elif defined(__ARM_NEON) || defined(_M_ARM64)
+    return "neon";
+#else
+    return "none";
+#endif
+}
 }  // namespace detail
 
 /// Runs the benchmark cases of one suite in one language: "cpp", or "capi" for a program that
@@ -231,11 +253,29 @@ public:
           repetitions_(std::stoi(detail::environment_variable("XBENCH_REPETITIONS", "5"))),
           min_time_ns_(1e6 * std::stod(detail::environment_variable("XBENCH_MIN_TIME_MS", "100")))
     {
+        context("simd", detail::simd());
     }
 
-    /// Records what `function` returns, then times it. Do the set-up outside it.
+    /// Records what else the speeds depend on, such as the number of threads or the BLAS library.
+    template <class T> void context(std::string_view name, const T& value)
+    {
+        context_ += context_.empty() ? "" : ",";
+        detail::append_text(context_, name);
+        context_ += ':';
+        detail::append(context_, value);
+    }
+
+    /// Adds a measure that the harness cannot take itself: "gpu_time_ns", "allocations" or
+    /// "allocated_bytes". `total` returns the total so far, once the work it counts is done.
+    void counter(std::string_view measure, std::function<double()> total)
+    {
+        counters_.emplace_back(measure, std::move(total));
+    }
+
+    /// Records what `function` returns, then times it. Do the set-up outside it. With `items`,
+    /// the number of things that one call handles, the report shows how many it handles a second.
     /// A case whose name does not contain XBENCH_FILTER is left out.
-    template <std::invocable F> void run(std::string_view name, F&& function)
+    template <std::invocable F> void run(std::string_view name, F&& function, std::size_t items = 0)
     {
         if (!names_.emplace(name).second)
         {
@@ -250,8 +290,18 @@ public:
         cases_ += ":{\"value\":";
         const auto value = function();
         detail::append(cases_, value);
-        cases_ += ",\"samples_ns\":";
-        detail::append(cases_, values_only_ ? std::vector<double>{} : time(function));
+        if (values_only_)
+        {
+            cases_ += ",\"samples_ns\":[]";
+        }
+        else
+        {
+            time(function);
+        }
+        if (items != 0)
+        {
+            cases_ += ",\"items\":" + std::to_string(items);
+        }
         cases_ += '}';
     }
 
@@ -264,6 +314,7 @@ public:
         detail::append_text(out, language_);
         out += ",\"environment\":";
         detail::append_text(out, detail::compiler());
+        out += ",\"context\":{" + context_ + '}';
 #if defined(NDEBUG)
         out += ",\"optimized\":true";
 #else
@@ -287,35 +338,78 @@ public:
     }
 
 private:
-    template <class F> static double elapsed(F& function, std::int64_t count)
+    /// What a loop took in total: the CPU time, the elapsed time, then what each counter adds.
+    using totals = std::vector<double>;
+
+    void read_counters(totals& out) const
     {
-        const double start = detail::cpu_time_ns();
+        for (std::size_t i = 0; i < counters_.size(); ++i)
+        {
+            out[i + 2] = counters_[i].second();
+        }
+    }
+
+    template <class F> totals measure(F& function, std::int64_t count) const
+    {
+        // Nothing is allocated between the two readings of the counters.
+        totals       before(counters_.size() + 2);
+        totals       after(counters_.size() + 2);
+        const auto   start = std::chrono::steady_clock::now();
+        const double cpu   = detail::cpu_time_ns();
+        read_counters(before);
         for (std::int64_t i = 0; i < count; ++i)
         {
             const auto value = function();
             do_not_optimize(value);
         }
-        return detail::cpu_time_ns() - start;
+        read_counters(after);
+        after[0] = detail::cpu_time_ns() - cpu;
+        after[1] =
+            std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - start)
+                .count();
+        std::ranges::transform(after, before, after.begin(), std::minus{});
+        return after;
     }
 
-    template <class F> std::vector<double> time(F& function) const
+    /// How much of the minimum time a loop has lasted: its elapsed time, but only the CPU time when
+    /// the thread did not run all along. A fifth of the elapsed time is enough when it waits.
+    static double progress(const totals& loop)
+    {
+        return std::min(loop[1], std::max(loop[0], loop[1] / 5));
+    }
+
+    template <class F> void time(F& function)
     {
         // Grow the loop until it lasts the minimum time: this is the warm-up too.
         std::int64_t count = 1;
-        double       ns    = elapsed(function, count);
+        double       ns    = progress(measure(function, count));
         while (ns < min_time_ns_)
         {
             const double growth = 1.2 * min_time_ns_ / std::max(ns, 1.0);
             count *= static_cast<std::int64_t>(std::ceil(std::clamp(growth, 2.0, 10.0)));
-            ns = elapsed(function, count);
+            ns = progress(measure(function, count));
         }
-        std::vector<double> samples;
-        samples.reserve(static_cast<std::size_t>(repetitions_));
+        std::vector<totals> samples(counters_.size() + 2);
         for (int i = 0; i < repetitions_; ++i)
         {
-            samples.push_back(elapsed(function, count) / static_cast<double>(count));
+            const totals loop = measure(function, count);
+            for (std::size_t j = 0; j < loop.size(); ++j)
+            {
+                samples[j].push_back(loop[j] / static_cast<double>(count));
+            }
         }
-        return samples;
+        cases_ += ",\"samples_ns\":";
+        detail::append(cases_, samples[0]);
+        cases_ += ",\"measures\":{\"real_time_ns\":";
+        detail::append(cases_, samples[1]);
+        for (std::size_t i = 0; i < counters_.size(); ++i)
+        {
+            cases_ += ',';
+            detail::append_text(cases_, counters_[i].first);
+            cases_ += ':';
+            detail::append(cases_, samples[i + 2]);
+        }
+        cases_ += "},\"iterations\":" + std::to_string(count);
     }
 
     std::string           suite_;
@@ -325,6 +419,9 @@ private:
     int                   repetitions_;
     double                min_time_ns_;
     std::set<std::string> names_;
+    std::string           context_;
     std::string           cases_;
+
+    std::vector<std::pair<std::string, std::function<double()>>> counters_;
 };
 }  // namespace xbench

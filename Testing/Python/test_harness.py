@@ -10,15 +10,18 @@ import json
 import math
 import os
 import shutil
+import statistics
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 import xbench
-from xbench import compare as cmp
+from xbench import harness
+from xbench.schema import check_result
 
 ROOT = Path(__file__).resolve().parents[2]
 HARNESS = ROOT / "src" / "xbench" / "harness"
@@ -35,6 +38,7 @@ VALUES: dict[str, Any] = {
     "empty": [],
     "matrix": [[1.0, 2.5], [3.0, 4.0]],
     "named": {"df": 0.5, "rate": 2.0},
+    "wait": True,  # for 2 ms, after which the GPU says it worked for 1 ms
 }
 WRITTEN = {**VALUES, "nan": "NaN", "infinities": ["Infinity", "-Infinity"]}
 
@@ -45,8 +49,11 @@ def missing(what: str) -> None:
     pytest.skip(f"{what} not found")
 
 
-def check(command: list[str], language: str, output: Path) -> None:
-    """Run a program of the cases above and check what it writes."""
+def check(command: list[str], language: str, output: Path, *counters: str) -> None:
+    """Run a program of the cases above and check what it writes.
+
+    ``counters`` are the measures that this harness takes besides the usual ones.
+    """
     environment = {
         **os.environ,
         "XBENCH_OUTPUT": str(output),
@@ -55,20 +62,50 @@ def check(command: list[str], language: str, output: Path) -> None:
         "XBENCH_FILTER": "",
     }
     subprocess.run(command, env=environment, check=True)
-    data = cmp.check_result(
+    data = check_result(
         json.loads(output.read_text(encoding="utf-8")), language, "harness"
     )
+    context = data["context"]
+    assert context.pop("simd", "none") in ("avx512", "avx2", "sse2", "neon", "none")
+    assert context == {"threads": 4, "blas": "none"}
     values = {name: case["value"] for name, case in data["cases"].items()}
     assert values == WRITTEN
     assert isinstance(values["whole"], float)
     assert isinstance(values["integer"], int)
-    for case in data["cases"].values():
-        assert len(case["samples_ns"]) == 3
-        assert all(ns >= 0 for ns in case["samples_ns"])
+    medians: dict[str, dict[str, float]] = {}
+    for name, case in data["cases"].items():
+        measures = {"cpu": case["samples_ns"], **case["measures"]}
+        assert set(measures) == {"cpu", "real_time_ns", "gpu_time_ns", *counters}
+        assert all(len(samples) == 3 for samples in measures.values())
+        medians[name] = {k: statistics.median(x) for k, x in measures.items()}
+        assert medians[name]["real_time_ns"] > 0
+        assert case["iterations"] >= 1
+        assert case.get("items") == (4 if name == "matrix" else None)
+    wait = medians.pop("wait")
+    assert wait["real_time_ns"] >= 2e6 > 2 * wait["cpu"]
+    assert wait["gpu_time_ns"] == 1e6
+    # Waiting is not work: the loop ends long before the CPU time is the minimum time.
+    assert data["cases"]["wait"]["iterations"] <= 20
+    assert all(x["gpu_time_ns"] == 0 for x in medians.values())
+    for counter in counters:
+        assert medians["matrix"][counter] >= 1
+        assert medians["matrix"][counter] == int(medians["matrix"][counter])
+    if "allocations" in counters:
+        assert medians["real"]["allocations"] == 0
 
     subprocess.run(command, env={**environment, "XBENCH_FILTER": "in"}, check=True)
     data = json.loads(output.read_text(encoding="utf-8"))
     assert list(data["cases"]) == ["tiny", "infinities", "integer"]
+
+    only = {**environment, "XBENCH_VALUES_ONLY": "1"}
+    subprocess.run(command, env=only, check=True)
+    data = check_result(
+        json.loads(output.read_text(encoding="utf-8")), language, "harness"
+    )
+    assert {name: case["value"] for name, case in data["cases"].items()} == WRITTEN
+    for case in data["cases"].values():
+        assert case["samples_ns"] == []
+        assert "measures" not in case and "iterations" not in case
 
 
 def same(value: Any) -> Any:
@@ -77,8 +114,22 @@ def same(value: Any) -> Any:
 
 def run_python_cases() -> None:
     bench = xbench.Runner("harness")
+    gpu_time_ns = 0.0
+
+    def wait() -> bool:
+        nonlocal gpu_time_ns
+        time.sleep(0.002)
+        gpu_time_ns += 1e6
+        return True
+
+    bench.context("threads", 4)
+    bench.context("blas", "none")
+    bench.counter("gpu_time_ns", lambda: gpu_time_ns)
     for name, value in VALUES.items():
-        bench.run(name, functools.partial(same, value))
+        if name != "wait":
+            items = 4 if name == "matrix" else 0
+            bench.run(name, functools.partial(same, value), items)
+    bench.run("wait", wait)
     bench.write()
 
 
@@ -86,6 +137,19 @@ def test_python(tmp_path: Path) -> None:
     code = "import test_harness; test_harness.run_python_cases()"
     program = f"import sys; sys.path.insert(0, {str(ROOT / 'Testing/Python')!r}); "
     check([sys.executable, "-c", program + code], "python", tmp_path / "out.json")
+
+
+@pytest.mark.parametrize(
+    ("cpu", "real", "progress"),
+    [
+        (100, 100, 100),
+        (800, 100, 100),  # eight threads
+        (50, 100, 50),  # the machine is busy
+        (0, 100, 20),  # it waits, or the clock has not moved yet
+    ],
+)
+def test_how_long_a_loop_has_lasted(cpu: float, real: float, progress: float) -> None:
+    assert harness._progress([cpu, real, 7]) == progress
 
 
 def test_python_refuses_what_it_cannot_record() -> None:
@@ -122,7 +186,8 @@ def test_cpp(tmp_path: Path) -> None:
     subprocess.run(
         [compiler, *options, f"-I{include}", str(source)], check=True, cwd=tmp_path
     )
-    check([str(program)], "cpp", tmp_path / "out.json")
+    counters = ("allocations", "allocated_bytes")
+    check([str(program)], "cpp", tmp_path / "out.json", *counters)
 
 
 @pytest.mark.e2e
@@ -137,7 +202,7 @@ def test_java(tmp_path: Path) -> None:
     javac = [f"{home}/bin/javac", "-Xlint:all", "-Werror", "-encoding", "UTF-8"]
     subprocess.run([*javac, "-d", str(classes), *map(str, sources)], check=True)
     java = [f"{home}/bin/java", "-cp", str(classes), "HarnessValues"]
-    check(java, "java", tmp_path / "out.json")
+    check(java, "java", tmp_path / "out.json", "allocated_bytes")
 
 
 @pytest.mark.e2e
@@ -167,4 +232,5 @@ def test_csharp(tmp_path: Path) -> None:
     out = tmp_path / "out"
     build = [dotnet, "build", str(path), "-c", "Release", "-o", str(out)]
     subprocess.run([*build, "--nologo", "-v", "quiet"], check=True)
-    check([dotnet, str(out / "HarnessValues.dll")], "csharp", tmp_path / "out.json")
+    program = [dotnet, str(out / "HarnessValues.dll")]
+    check(program, "csharp", tmp_path / "out.json", "allocated_bytes")

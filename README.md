@@ -64,7 +64,8 @@ xbench run --reference reference/curves.json --runner cpp=build/curves_benchmark
 ```
 
 The first run has no reference, so it fails and writes `reference/curves.new.json`. Review
-that file, then move it over `reference/curves.json`. Do the same after an intended change.
+that file, then put it in place with `xbench accept reference/curves.json`. Do the same after an
+intended change.
 
 ### Compare a result with a reference
 
@@ -85,7 +86,8 @@ file has one value for all languages, so its value lines say `all`.
 ### Run some of the cases
 
 `--filter df` runs only the cases whose name contains `df`, in every language. The others are
-not reported as lost. Through ctest, set the variable instead:
+not reported as lost, and what an earlier run wrote for them in `.new.json` files stays.
+Through ctest, set the variable instead:
 
 ```bash
 XBENCH_FILTER=df ctest -L benchmark -V
@@ -112,7 +114,8 @@ This table is information only: it never fails a run.
 `xbench run --export-json report.json` also writes the outcome: every check with its status, the
 notes, the results of each language, and a `benchmarks` list with the `name`, `cpu_time` and `time_unit` fields of Google Benchmark. It
 has no `real_time`, because XBench measures only CPU time. A run that ends with status 2 writes
-no such file.
+no such file. Neither `--export-json` nor `--output` may name the reference or a file inside a
+reference folder.
 
 ## Use it from CMake
 
@@ -179,6 +182,8 @@ Leave out `XBind_DIR` and `DISCOUNTING_LANGUAGES` to run C++ alone.
   9% between runs on a busy Apple M4 Pro laptop. For a C++ case on a quiet machine, set
   `"speed": 0.05`. Run your suite a few times before you choose.
 - `languages` records who runs a case, so that a binding that loses one fails.
+- **`NaN` and infinities are text**, `"NaN"` and `"Infinity"`, as the harnesses write them. A
+  file with a number that is not finite, or a speed that is not above zero, is refused.
 
 ### One file per case and language
 
@@ -206,12 +211,18 @@ purpose, delete its file. `xbench compare` and `REFERENCE` in CMake take the fol
 ### Accept new values
 
 ```bash
-xbench compare reference/curves     # what is about to change
-xbench accept reference/curves      # put every .new.json file in place
+xbench compare reference/curves             # what is about to change
+xbench accept reference/curves --dry-run    # check and list the new files
+xbench accept reference/curves              # put every .new.json file in place
 ```
 
 `xbench accept` does the same for a single file. For a folder, `--filter python/` accepts only
 the files whose path contains that text.
+
+It checks every file first: one that cannot be read, or that belongs to another suite, case or
+language, ends it with status 2 and nothing changes. If a file cannot be moved, those already
+moved go back. It warns when a reference changed after the run that wrote its new file, and when
+a single file drops cases.
 
 ## What counts as a difference
 

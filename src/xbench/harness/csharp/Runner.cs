@@ -21,6 +21,8 @@ namespace XBench
         readonly string language;
         readonly StringBuilder cases = new StringBuilder();
         readonly HashSet<string> names = new HashSet<string>();
+        readonly Dictionary<string, object?> context = new Dictionary<string, object?>();
+        readonly Dictionary<string, Func<double>> counters = new Dictionary<string, Func<double>>();
         readonly string filter = Setting("XBENCH_FILTER", "");
         readonly bool valuesOnly = Setting("XBENCH_VALUES_ONLY", "0") == "1";
         readonly int repetitions = int.Parse(Setting("XBENCH_REPETITIONS", "5"), CultureInfo.InvariantCulture);
@@ -30,13 +32,25 @@ namespace XBench
         {
             this.suite = suite;
             this.language = language;
+            Counter("allocated_bytes", () => GC.GetAllocatedBytesForCurrentThread());
         }
+
+        /// <summary>Records what else the speeds depend on, such as the number of threads.</summary>
+        public void Context(string name, object? value) => context[name] = value;
+
+        /// <summary>
+        /// Adds a measure that the harness cannot take itself, "gpu_time_ns" or "allocations", or
+        /// replaces "allocated_bytes", which it takes for the calling thread. <paramref name="total"/>
+        /// returns the total so far, once the work it counts is done.
+        /// </summary>
+        public void Counter(string measure, Func<double> total) => counters[measure] = total;
 
         /// <summary>
         /// Records what <paramref name="function"/> returns, then times it. Do the set-up outside it.
-        /// A case whose name does not contain XBENCH_FILTER is left out.
+        /// With <paramref name="items"/>, the number of things that one call handles, the report shows
+        /// how many it handles a second. A case whose name does not contain XBENCH_FILTER is left out.
         /// </summary>
-        public void Run<T>(string name, Func<T> function)
+        public void Run<T>(string name, Func<T> function, long items = 0)
         {
             if (!names.Add(name)) throw new ArgumentException("xbench: case defined twice: " + name);
             if (!name.Contains(filter, StringComparison.Ordinal)) return;
@@ -44,8 +58,9 @@ namespace XBench
             AppendText(cases, name);
             cases.Append(":{\"value\":");
             Append(cases, function());
-            cases.Append(",\"samples_ns\":");
-            Append(cases, valuesOnly ? Array.Empty<double>() : Time(function));
+            if (valuesOnly) cases.Append(",\"samples_ns\":[]");
+            else Time(function);
+            if (items != 0) cases.Append(",\"items\":").Append(items.ToString(CultureInfo.InvariantCulture));
             cases.Append('}');
         }
 
@@ -58,6 +73,8 @@ namespace XBench
             AppendText(result, language);
             result.Append(",\"environment\":");
             AppendText(result, ".NET " + Environment.Version);
+            result.Append(",\"context\":");
+            Append(result, context);
 #if DEBUG
             result.Append(",\"optimized\":false");
 #else
@@ -69,31 +86,62 @@ namespace XBench
             else File.WriteAllText(path, result.ToString());
         }
 
-        double[] Time<T>(Func<T> function)
+        void Time<T>(Func<T> function)
         {
+            var totals = new List<Func<double>>(counters.Values).ToArray();
             // Grow the loop until it lasts the minimum time: this is the warm-up too.
             long count = 1;
-            for (double ns = Elapsed(function, count); ns < minTimeNs; ns = Elapsed(function, count))
+            double ns = Progress(Measure(function, count, totals));
+            while (ns < minTimeNs)
             {
                 double growth = 1.2 * minTimeNs / Math.Max(ns, 1.0);
                 count *= (long)Math.Ceiling(Math.Min(Math.Max(growth, 2.0), 10.0));
+                ns = Progress(Measure(function, count, totals));
             }
-            var samples = new double[repetitions];
-            for (int i = 0; i < repetitions; i++) samples[i] = Elapsed(function, count) / count;
-            return samples;
+            var samples = new double[totals.Length + 2][];
+            for (int j = 0; j < samples.Length; j++) samples[j] = new double[repetitions];
+            for (int i = 0; i < repetitions; i++)
+            {
+                double[] loop = Measure(function, count, totals);
+                for (int j = 0; j < loop.Length; j++) samples[j][i] = loop[j] / count;
+            }
+            var measures = new Dictionary<string, object?> { ["real_time_ns"] = samples[1] };
+            int next = 2;
+            foreach (string name in counters.Keys) measures[name] = samples[next++];
+            cases.Append(",\"samples_ns\":");
+            Append(cases, samples[0]);
+            cases.Append(",\"measures\":");
+            Append(cases, measures);
+            cases.Append(",\"iterations\":").Append(count.ToString(CultureInfo.InvariantCulture));
         }
 
-        static double Elapsed<T>(Func<T> function, long count)
+        /// <summary>
+        /// What <paramref name="count"/> calls take in total: the CPU time, the elapsed time, then what
+        /// each counter adds. Nothing is allocated between the two readings of the counters.
+        /// </summary>
+        static double[] Measure<T>(Func<T> function, long count, Func<double>[] totals)
         {
             T last = default!;
+            var before = new double[totals.Length];
+            var loop = new double[totals.Length + 2];
             using var process = Process.GetCurrentProcess();
-            TimeSpan start = process.TotalProcessorTime;
+            long real = Stopwatch.GetTimestamp();
+            TimeSpan cpu = process.TotalProcessorTime;
+            for (int i = 0; i < totals.Length; i++) before[i] = totals[i]();
             for (long i = 0; i < count; i++) last = function();
+            for (int i = 0; i < totals.Length; i++) loop[i + 2] = totals[i]() - before[i];
             process.Refresh();
-            double ns = 100.0 * (process.TotalProcessorTime - start).Ticks;
+            loop[0] = 100.0 * (process.TotalProcessorTime - cpu).Ticks;
+            loop[1] = 1e9 * (Stopwatch.GetTimestamp() - real) / Stopwatch.Frequency;
             sink = last;
-            return ns;
+            return loop;
         }
+
+        /// <summary>
+        /// How much of the minimum time a loop has lasted: its elapsed time, but only the CPU time when
+        /// the thread did not run all along. A fifth of the elapsed time is enough when it waits.
+        /// </summary>
+        static double Progress(double[] loop) => Math.Min(loop[1], Math.Max(loop[0], loop[1] / 5));
 
         static string Setting(string name, string fallback) =>
             Environment.GetEnvironmentVariable(name) ?? fallback;
