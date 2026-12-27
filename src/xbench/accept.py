@@ -15,6 +15,7 @@ from collections.abc import Iterable, Sequence
 from pathlib import Path
 
 from xbench import folder as fld
+from xbench.diff import diff_path
 from xbench.schema import check_reference, read_json, SchemaError
 
 
@@ -40,7 +41,7 @@ def check_folder(new: Sequence[Path], folder: Path) -> None:
     """Refuse new files that would leave a folder that ``xbench run`` cannot read."""
     fld.read(folder, new)
     places: dict[str, Path] = {}
-    kept = {p for p in folder.rglob("*.json") if not p.name.endswith(fld.NEW)}
+    kept = fld.reference_files(folder)
     for path in sorted({*kept, *map(fld.accepted_path, new)}):
         other = places.setdefault(str(path).casefold(), path)
         if other != path:
@@ -83,7 +84,10 @@ def _runs(path: Path) -> set[str]:
 
 
 def put_in_place(new: Sequence[Path]) -> None:
-    """Move each new file over its reference; when one fails, move all of them back."""
+    """Move each new file over its reference; when one fails, move all of them back.
+
+    What showed the difference to the old reference goes, once all of them are in place.
+    """
     with tempfile.TemporaryDirectory(prefix="xbench-") as backups:
         moves = [
             (path, fld.accepted_path(path), Path(backups) / str(i))
@@ -101,6 +105,8 @@ def put_in_place(new: Sequence[Path]) -> None:
             stuck = _move_back(done)
             left = f"accepted all the same: {', '.join(stuck)}" if stuck else ""
             raise SchemaError(f"{error}; {left or 'nothing was accepted'}") from error
+    for path in new:
+        diff_path(path).unlink(missing_ok=True)
 
 
 def _move_back(done: Iterable[tuple[Path, Path, Path]]) -> list[str]:

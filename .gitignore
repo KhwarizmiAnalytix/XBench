@@ -7,5 +7,6 @@ __pycache__/
 .lintbin/
 build*/
 dist/
-# Written by xbench run for review; accept one by moving it over its reference.
+# Written by xbench run for review: xbench accept puts the new files in place.
 *.new.json
+*.diff.json

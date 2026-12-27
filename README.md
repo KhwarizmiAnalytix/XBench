@@ -188,7 +188,7 @@ Leave out `XBind_DIR` and `DISCOUNTING_LANGUAGES` to run C++ alone.
 ### One file per case and language
 
 Name a folder instead of a `.json` file, `--reference reference/curves`, and each case of each
-language has a file of its own, `reference/curves/cpp/df_5y.json`:
+language has a regression file of its own, `reference/curves/cpp/df_5y.json`:
 
 ```json
 {
@@ -197,16 +197,70 @@ language has a file of its own, `reference/curves/cpp/df_5y.json`:
   "case": "df_5y",
   "language": "cpp",
   "tolerance": {"absolute": 1e-15, "relative": 1e-12, "speed": 0.1},
-  "value": 0.8607079764250578,
-  "speed": {
-    "Apple M4 Pro, Darwin arm64": {"environment": "clang 23.1.7", "cpu_time_ns": 2.19753}
-  }
+  "value": 0.8607079764250578
 }
 ```
 
 A `/` in the name of a case makes a subfolder. Each language is compared with its own value. A run
-writes `df_5y.new.json` beside each file that differs, and only there. When a case is gone on
-purpose, delete its file. `xbench compare` and `REFERENCE` in CMake take the folder too.
+writes `df_5y.new.json` beside each regression file whose value differs. Platform timings live in
+separate files, for example `df_5y_cpu_Apple M4 Pro, Darwin arm64.json`:
+
+```json
+{
+  "kind": "timing",
+  "schema": 1,
+  "suite": "curves",
+  "case": "df_5y",
+  "language": "cpp",
+  "platform": "Apple M4 Pro, Darwin arm64",
+  "device": "cpu",
+  "environment": "clang 23.1.7",
+  "timings": {"cpu_time_ns": 2.19753}
+}
+```
+
+GPU measurements use a corresponding `_gpu_<platform>.json` file. Timing changes write
+`<case>_cpu_<platform>.new.json` or `<case>_gpu_<platform>.new.json`, independently of regression
+files. When a case is gone on purpose, delete its files. `xbench compare` and `REFERENCE` in CMake
+take the folder too.
+
+### See what differs
+
+A run also writes a `.diff.json` file beside each new file, `df_5y.diff.json` beside
+`df_5y.new.json`, with only what the new file changes:
+
+```json
+{
+  "kind": "diff",
+  "schema": 1,
+  "suite": "curves",
+  "case": "df_5y",
+  "language": "cpp",
+  "platform": "Apple M4 Pro, Darwin arm64",
+  "device": "cpu",
+  "reference": "df_5y_cpu_Apple M4 Pro, Darwin arm64.json",
+  "new": "df_5y_cpu_Apple M4 Pro, Darwin arm64.new.json",
+  "outside_tolerance": ["speed: slower: 3 ns ±0.4%, reference 2 ns, +50.0% (tolerance 10%)"],
+  "changes": [
+    {
+      "path": "timings.cpu_time_ns",
+      "reference": 2.0,
+      "new": 3.0,
+      "difference": 1.0,
+      "relative": 0.5
+    }
+  ]
+}
+```
+
+- `changes` lists every place that differs, also within tolerance: `value[3].date` is a place in a
+  value. A place that only one file has lacks `reference` or `new`.
+- `outside_tolerance` says what made the case differ, as the report does. For a single reference
+  file, it has the texts of each case under its name.
+- A new case has no such file. A value that has a `source` or is a bound has one without `new`,
+  because a run never replaces it.
+- The next run of the case, or `xbench accept`, removes it. Ignore `*.new.json` and `*.diff.json`
+  in git.
 
 ### Accept new values
 

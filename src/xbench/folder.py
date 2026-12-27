@@ -1,31 +1,32 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 XSigma
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 OR LicenseRef-Commercial
 
-"""A reference with one file per case and language: ``<folder>/<language>/<case>.json``.
+"""A folder reference with separate regression and platform timing files.
 
-A ``/`` in the name of a case makes a subfolder. In memory, each language has a
-reference of its own, in the form that :mod:`xbench.compare` reads. Its cases hold all
-that their files do, so that a new file keeps what a run does not change.
+A case has one regression file and separate CPU or GPU timing files per platform. A
+``/`` in the case name makes a subfolder. In memory, each language has a reference in
+the form that :mod:`xbench.compare` reads.
 """
 
 from __future__ import annotations
 
-import copy
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, unquote
+from urllib.parse import quote
 
-from xbench import compare as cmp, schema
-from xbench.compare import Comparison, Run, Status
+from xbench import compare as cmp, diff, schema
+from xbench.compare import Check, Comparison, Run, Status
+from xbench.diff import DIFF, NEW
 from xbench.schema import Json, MEASURES, SchemaError
 
 CASE_SCHEMA = 1
-NEW = ".new.json"
+TIMING_KIND = "timing"
+GPU_COLUMNS = {MEASURES["gpu_time"]}
 # The order in a file; what else it holds comes last.
 FIELDS = (
     *("schema", "suite", "case", "language", "tolerance"),
-    *("compare", "independent", "source", "value", "recorded", "speed"),
+    *("compare", "independent", "source", "value", "recorded"),
 )
 
 References = dict[str, Json]  # language -> its reference
@@ -35,34 +36,127 @@ def is_folder(reference: Path) -> bool:
     return reference.is_dir() or reference.suffix != ".json"
 
 
-def case_path(folder: Path, language: str, case: str, ending: str = ".json") -> Path:
-    """The file of a case; characters that a file system may refuse become %XX."""
+def _parts(language: str, case: str) -> list[str]:
+    """The path of a case; characters that a file system may refuse become %XX."""
     parts = [quote(part, safe=" ()+,=") for part in [language, *case.split("/")]]
     if any(part in ("", ".", "..") for part in parts):
         raise SchemaError(f"case {case!r} of {language!r} cannot name a file")
-    if parts[-1].endswith(".new"):  # not the new file of another case
-        parts[-1] = parts[-1][: -len(".new")] + "%2Enew"
+    for ending in (".new", ".diff"):  # not what a run writes for another case
+        if parts[-1].endswith(ending):
+            parts[-1] = parts[-1].removesuffix(ending) + "%2E" + ending[1:]
+    return parts
+
+
+def case_path(folder: Path, language: str, case: str, ending: str = ".json") -> Path:
+    """The file of a case."""
+    parts = _parts(language, case)
     return folder.joinpath(*parts[:-1], parts[-1] + ending)
 
 
-def _read_file(path: Path) -> Json:
+def timing_path(
+    folder: Path,
+    language: str,
+    case: str,
+    platform: str,
+    device: str,
+    ending: str = ".json",
+) -> Path:
+    """The timing sidecar for a case and platform."""
+    if device not in ("cpu", "gpu"):
+        raise SchemaError(f"unknown timing device {device!r}")
+    parts = _parts(language, case)
+    leaf = f"{parts[-1]}_{device}_{quote(platform, safe=' ()+,=.-_')}{ending}"
+    return folder.joinpath(*parts[:-1], leaf)
+
+
+def _read_file(path: Path, data: Any | None = None) -> Json:
     try:
-        data = schema.read_json(path)
+        data = schema.read_json(path) if data is None else data
         if not isinstance(data, dict) or data.get("schema") != CASE_SCHEMA:
             raise SchemaError(f"not an xbench case of schema {CASE_SCHEMA}")
-        wanted = {"suite", "case", "language", "tolerance", "value", "speed"}
+        if "speed" in data:
+            raise SchemaError("speed belongs in a platform timing file")
+        wanted = {"suite", "case", "language", "tolerance", "value"}
         if missing := wanted - set(data):
             raise SchemaError(f"missing {', '.join(sorted(missing))}")
         for key in ("suite", "case", "language"):
             schema.check_text(data[key], key)
         schema.check_tolerance(data["tolerance"], "case", complete=True)
         schema.check_expected(data, "")
-        schema.check_object(data["speed"], "speed")
-        for host, speeds in data["speed"].items():
-            schema.check_speeds(speeds, f"speed.{host}", by_case=False)
     except SchemaError as error:
         raise SchemaError(f"{path}: {error}") from error
     return data
+
+
+def _read_timing(path: Path, data: Any, folder: Path, ending: str) -> Json:
+    try:
+        if not isinstance(data, dict) or data.get("schema") != CASE_SCHEMA:
+            raise SchemaError(f"not an xbench timing file of schema {CASE_SCHEMA}")
+        if data.get("kind") != TIMING_KIND:
+            raise SchemaError(f"not an xbench timing file of schema {CASE_SCHEMA}")
+        wanted = {
+            "suite",
+            "case",
+            "language",
+            "platform",
+            "device",
+            "environment",
+            "timings",
+        }
+        if missing := wanted - set(data):
+            raise SchemaError(f"missing {', '.join(sorted(missing))}")
+        for key in (
+            "suite",
+            "case",
+            "language",
+            "platform",
+            "device",
+            "environment",
+        ):
+            schema.check_text(data[key], key)
+        if data["device"] not in ("cpu", "gpu"):
+            raise SchemaError("device must be cpu or gpu")
+        schema.check_context(data.get("context", {}), "context")
+        if "recorded" in data:
+            schema.check_text(data["recorded"], "recorded")
+        schema.check_object(data["timings"], "timings")
+        if unknown := set(data["timings"]) - set(MEASURES.values()):
+            raise SchemaError(f"unknown timing {', '.join(sorted(unknown))}")
+        device = data["device"]
+        if any(
+            (column in GPU_COLUMNS) != (device == "gpu") for column in data["timings"]
+        ):
+            raise SchemaError("CPU and GPU timings need separate files")
+        for column, amount in data["timings"].items():
+            positive = column.endswith("_ns")
+            if not schema.is_finite(amount) or (
+                amount <= 0 if positive else amount < 0
+            ):
+                comparison = "> 0" if positive else ">= 0"
+                raise SchemaError(
+                    f"timings.{column} must be a finite number {comparison}"
+                )
+        expected = timing_path(
+            folder,
+            data["language"],
+            data["case"],
+            data["platform"],
+            device,
+            ending,
+        )
+        if path != expected:
+            raise SchemaError(
+                f"holds timing for {data['case']!r} on {data['platform']!r}, "
+                "not its own"
+            )
+    except SchemaError as error:
+        raise SchemaError(f"{path}: {error}") from error
+    return data
+
+
+def reference_files(folder: Path) -> set[Path]:
+    """The files of a folder that hold the reference: not what a run writes."""
+    return {p for p in folder.rglob("*.json") if not p.name.endswith((NEW, DIFF))}
 
 
 def new_files(folder: Path) -> list[Path]:
@@ -74,9 +168,14 @@ def accepted_path(new: Path) -> Path:
     return new.with_name(new.name.removesuffix(NEW) + ".json")
 
 
-def read(folder: Path, new: Iterable[Path] = ()) -> References:
-    """The reference of each language, as if the files ``new`` were accepted."""
-    paths = {p for p in folder.rglob("*.json") if not p.name.endswith(NEW)}
+def read(
+    folder: Path, new: Iterable[Path] = (), files: dict[Path, Json] | None = None
+) -> References:
+    """The reference of each language, as if the files ``new`` were accepted.
+
+    ``files``, when given, receives what each file holds.
+    """
+    paths = reference_files(folder)
     new = set(new)
     paths -= {accepted_path(p) for p in new}
     paths |= new
@@ -85,21 +184,38 @@ def read(folder: Path, new: Iterable[Path] = ()) -> References:
     origins: dict[tuple[str, str], dict[str, set[str]]] = {}
     suites: set[str] = set()
     for path in sorted(paths):
-        data = _read_file(path)
-        name, language = data["case"], data["language"]
+        try:
+            raw = schema.read_json(path)
+        except SchemaError as error:
+            raise SchemaError(f"{path}: {error}") from error
         ending = NEW if path.name.endswith(NEW) else ".json"
-        place = case_path(folder, language, name, ending)
+        if isinstance(raw, dict) and raw.get("kind") == TIMING_KIND:
+            data = _read_timing(path, raw, folder, ending)
+            name, language = data["case"], data["language"]
+            device = data["device"]
+            place = timing_path(
+                folder, language, name, data["platform"], device, ending
+            )
+        else:
+            data = _read_file(path, raw)
+            name, language = data["case"], data["language"]
+            place = case_path(folder, language, name, ending)
         if path != place:
-            raise SchemaError(f"{path}: holds case {name!r} of {language}, not its own")
+            raise SchemaError(f"{path}: holds case or timing for {name!r}, not its own")
+        if files is not None:
+            files[path] = data
         suites.add(data["suite"])
         reference = references.setdefault(language, schema.new_reference(data["suite"]))
-        reference["cases"][name] = {**data, "languages": [language]}
-        for host, measured in data["speed"].items():
-            speeds = reference["speed"].setdefault(host, {}).setdefault(language, {})
-            for column in MEASURES.values():
-                if column in measured:
-                    speeds.setdefault(column, {})[name] = measured[column]
-            texts = {"": measured["environment"], **measured.get("context", {})}
+        if data.get("kind") != TIMING_KIND:
+            reference["cases"][name] = {**data, "languages": [language]}
+            continue
+        host = data["platform"]
+        measured = data["timings"]
+        speeds = reference["speed"].setdefault(host, {}).setdefault(language, {})
+        for column, amount in measured.items():
+            speeds.setdefault(column, {})[name] = amount
+        if measured:
+            texts = {"": data["environment"], **data.get("context", {})}
             for key, text in texts.items():
                 origin = origins.setdefault((language, host), {})
                 origin.setdefault(key, set()).add(str(text))
@@ -133,6 +249,7 @@ def compare(
         merged.notes += [n for n in comparison.notes if n not in merged.notes]
         merged.updated[language] = comparison.updated
         merged.changed |= comparison.changed
+        merged.kept |= comparison.kept
         for name in own[language]["cases"]:
             if name not in comparison.updated["cases"]:
                 path = case_path(folder, language, name)
@@ -184,9 +301,13 @@ def compare_saved(
 
 def write_new(
     folder: Path, comparison: Comparison, results: Iterable[Json], host: str
-) -> list[Path]:
-    """Write in ``folder`` a new file for each case that changed. Returns the files."""
+) -> dict[Path, Json]:
+    """Write new regression and timing files for cases that changed.
+
+    Returns what each one holds.
+    """
     written: dict[str, Path] = {}
+    documents: dict[Path, Json] = {}
     for result in results:
         language = result["language"]
         updated = comparison.updated[language]
@@ -195,52 +316,142 @@ def write_new(
             if who == language:
                 kinds.setdefault(name, set()).add(kind)
         for name, case in updated["cases"].items():
-            if name not in kinds:
+            changed = kinds.get(name, set())
+            if "value" in changed:
+                path = case_path(folder, language, name, NEW)
+                _record_path(written, path)
+                data: Json = {
+                    **case,
+                    "schema": CASE_SCHEMA,
+                    "suite": updated["suite"],
+                    "case": name,
+                    "language": language,
+                    "tolerance": {
+                        **updated["tolerance"],
+                        **case.get("tolerance", {}),
+                    },
+                }
+                data.pop("languages", None)
+                data.pop("speed", None)
+                ordered = [key for key in FIELDS if key in data]
+                ordered += [key for key in data if key not in FIELDS]
+                documents[path] = {key: data[key] for key in ordered}
+
+            timing_kinds = changed - {"value"}
+            if not timing_kinds:
                 continue
-            path = case_path(folder, language, name, NEW)
-            if written.setdefault(str(path).casefold(), path) != path:
-                raise SchemaError(f"{path}: another case differs only in upper case")
-            data: Json = {
-                **case,
-                "schema": CASE_SCHEMA,
-                "suite": updated["suite"],
-                "case": name,
-                "language": language,
-                "tolerance": {**updated["tolerance"], **case.get("tolerance", {})},
-                "speed": copy.deepcopy(case.get("speed", {})),
-            }
-            del data["languages"]
             speeds = updated["speed"].get(host, {}).get(language, {})
-            for kind, column in MEASURES.items():
-                if kind in kinds[name]:
-                    _set_speed(data["speed"], host, speeds, column, name)
-            ordered = [key for key in FIELDS if key in data]
-            ordered += [key for key in data if key not in FIELDS]
-            schema.write_json(path, {key: data[key] for key in ordered})
-    return list(written.values())
+            for device in ("cpu", "gpu"):
+                columns = (
+                    GPU_COLUMNS
+                    if device == "gpu"
+                    else set(MEASURES.values()) - GPU_COLUMNS
+                )
+                measures = {
+                    kind for kind, column in MEASURES.items() if column in columns
+                }
+                if not timing_kinds & measures:
+                    continue
+                path = timing_path(folder, language, name, host, device, NEW)
+                _record_path(written, path)
+                data = {
+                    "kind": TIMING_KIND,
+                    "schema": CASE_SCHEMA,
+                    "suite": updated["suite"],
+                    "case": name,
+                    "language": language,
+                    "platform": host,
+                    "device": device,
+                    "environment": speeds.get("environment") or result["environment"],
+                    "timings": {
+                        column: amounts[name]
+                        for column in columns
+                        if name in (amounts := speeds.get(column, {}))
+                    },
+                }
+                if speeds.get("context") or result.get("context"):
+                    data["context"] = speeds.get("context", result.get("context", {}))
+                if speeds.get("recorded"):
+                    data["recorded"] = speeds["recorded"]
+                documents[path] = data
+    for path, data in documents.items():
+        schema.write_json(path, data)
+    return documents
 
 
-def _set_speed(speed: Json, host: str, speeds: Json, column: str, name: str) -> None:
-    """Give the file of a case the new amount of one measure, or drop it."""
-    if name in speeds.get(column, {}):
-        about = ("environment", "context", "recorded")
-        old = {k: v for k, v in speed.get(host, {}).items() if k not in about}
-        now = {key: speeds[key] for key in about if speeds.get(key)}
-        speed[host] = {**now, **old, column: speeds[column][name]}
-    else:
-        speed[host].pop(column)
-        if not any(measure in speed[host] for measure in MEASURES.values()):
-            del speed[host]
+def write_diffs(
+    folder: Path,
+    output: Path,
+    files: Mapping[Path, Json],
+    new: Mapping[Path, Json],
+    comparison: Comparison,
+    results: Iterable[Json],
+) -> list[Path]:
+    """Show in a file what each file of ``new``, in ``output``, changes in ``folder``.
+
+    ``files`` and ``new`` say what the files hold: see :func:`read`, :func:`write_new`.
+    A value that no new file replaces, because it has a source or is a bound, has such a
+    file too when it is outside tolerance. A new case has none: it changes nothing.
+    """
+    checks: dict[tuple[str, str], list[Check]] = {}
+    for check in comparison.checks:
+        checks.setdefault((check.language, check.case), []).append(check)
+    written: list[Path] = []
+
+    def write(path: Path, place: Path, data: Json, new_name: str | None) -> None:
+        old = files[place]
+        if not (changes := list(diff.changes(old, data))):
+            return
+        timings = data.get("timings", {}) | old.get("timings", {})
+        kinds = {kind for kind, column in MEASURES.items() if column in timings}
+        about = ("suite", "case", "language", "platform", "device")
+        judged = checks.get((data["language"], data["case"]), [])
+        document = {
+            "kind": diff.DIFF_KIND,
+            "schema": diff.DIFF_SCHEMA,
+            **{key: data[key] for key in about if key in data},
+            "reference": place.name,
+            **({"new": new_name} if new_name else {}),
+            "outside_tolerance": diff.outside(
+                c for c in judged if c.kind in (kinds or {"value"})
+            ),
+            "changes": changes,
+        }
+        schema.write_json(path, document)
+        written.append(path)
+
+    for path, data in new.items():
+        place = accepted_path(folder / path.relative_to(output))
+        if place in files:
+            write(diff.diff_path(path), place, data, path.name)
+    for (language, name), value in cmp.refused(comparison, results).items():
+        place = case_path(folder, language, name)
+        data = {**files[place], "value": value}
+        write(case_path(output, language, name, DIFF), place, data, None)
+    return written
+
+
+def _record_path(written: dict[str, Path], path: Path) -> None:
+    if written.setdefault(str(path).casefold(), path) != path:
+        raise SchemaError(f"{path}: another case differs only in upper case")
 
 
 def remove_new(folder: Path, languages: Iterable[str], case_filter: str) -> None:
-    """Remove the new files of an earlier run for the cases that ran again.
+    """Remove what an earlier run wrote for the cases that ran again.
 
     They are out of date. With ``case_filter``, those of the other cases stay.
     """
     for language in languages:
         root = folder / quote(language, safe=" ()+,=")
-        for path in new_files(root):
-            name = unquote(path.relative_to(root).as_posix().removesuffix(NEW))
+        for path in [*new_files(root), *sorted(root.rglob(f"*{DIFF}"))]:
+            try:
+                data = schema.read_json(path)
+            except SchemaError as error:
+                raise SchemaError(f"{path}: {error}") from error
+            kinds = (TIMING_KIND, diff.DIFF_KIND)
+            if isinstance(data, dict) and data.get("kind") in kinds:
+                name = data.get("case", "")
+            else:
+                name = path.relative_to(root).as_posix().removesuffix(NEW)
             if case_filter in name:
                 path.unlink()

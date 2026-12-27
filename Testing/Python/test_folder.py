@@ -14,9 +14,10 @@ from typing import Any
 
 import pytest
 
-from xbench import provenance, schema
+from xbench import folder as reference_folder, provenance, schema
 from xbench.cli import main
-from xbench.folder import case_path
+from xbench.compare import Run
+from xbench.folder import case_path, timing_path
 from xbench.schema import new_reference, SchemaError
 
 # Writes the cases of argv[2], name -> [value, nanoseconds], that the filter leaves.
@@ -66,6 +67,10 @@ class Bench:
     def read(self, name: str) -> Any:
         return json.loads((self.reference / name).read_text(encoding="utf-8"))
 
+    def timing(self, case: str, platform: str = "m", device: str = "cpu") -> Any:
+        path = timing_path(self.reference, "cpp", case, platform, device)
+        return json.loads(path.read_text(encoding="utf-8"))
+
     def change(self, name: str, **fields: Any) -> None:
         data = {**self.read(name), **fields}
         (self.reference / name).write_text(json.dumps(data), encoding="utf-8")
@@ -90,12 +95,24 @@ def test_a_file_per_case_and_language(
     assert bench(runs) == 1
     assert "xbench accept" in capsys.readouterr().out
     names = ["cpp/day/A", "cpp/day/B", "python/day/A"]
-    assert bench.files() == [f"{name}.new.json" for name in names]
+    expected = [f"{name}.new.json" for name in names]
+    expected += [
+        "cpp/day/A_cpu_m.new.json",
+        "cpp/day/B_cpu_m.new.json",
+        "python/day/A_cpu_m.new.json",
+    ]
+    assert bench.files() == sorted(expected)
     bench.accept()
-    assert bench.files() == [f"{name}.json" for name in names]
+    expected = [f"{name}.json" for name in names]
+    expected += [
+        "cpp/day/A_cpu_m.json",
+        "cpp/day/B_cpu_m.json",
+        "python/day/A_cpu_m.json",
+    ]
+    assert bench.files() == sorted(expected)
     data = bench.read("python/day/A.json")
-    runs_of = [data.pop("recorded"), data["speed"]["m"].pop("recorded")]
-    assert all(re.fullmatch(r"\d{4}-\d\d-\d\dT[\d:]{8}Z", run) for run in runs_of)
+    assert re.fullmatch(r"\d{4}-\d\d-\d\dT[\d:]{8}Z", data["recorded"])
+    data.pop("recorded")
     assert data == {
         "schema": 1,
         "suite": "s",
@@ -103,11 +120,13 @@ def test_a_file_per_case_and_language(
         "language": "python",
         "tolerance": {"absolute": 1e-15, "relative": 1e-12, "speed": 0.1},
         "value": 1.5,
-        "speed": {"m": {"environment": "e", "cpu_time_ns": 900.0}},
     }
+    timing = bench.read("python/day/A_cpu_m.json")
+    assert timing["timings"] == {"cpu_time_ns": 900.0}
+    assert timing["environment"] == "e"
     assert bench(runs) == 0
     assert "PASS: 6 checks within tolerance" in capsys.readouterr().out
-    assert bench.files() == [f"{name}.json" for name in names]
+    assert bench.files() == sorted(expected)
 
 
 def test_only_the_file_that_differs_is_written(accepted: Bench) -> None:
@@ -122,6 +141,74 @@ def test_only_the_file_that_differs_is_written(accepted: Bench) -> None:
     assert "cpp/day/B.new.json" in accepted.files()
     assert accepted({"cpp": CASES}, "--filter", "B") == 0
     assert "cpp/day/B.new.json" not in accepted.files()
+
+
+def test_a_diff_shows_what_a_new_file_changes(accepted: Bench) -> None:
+    changed = {"day/A": (1.5, 150.0), "day/B": ([1, 3, 4], 200.0)}
+    assert accepted({"cpp": changed}) == 1
+    names = [f for f in accepted.files() if f.endswith(".diff.json")]
+    assert names == ["cpp/day/A_cpu_m.diff.json", "cpp/day/B.diff.json"]
+    timing = accepted.read(names[0])
+    assert timing.pop("outside_tolerance")[0].startswith("speed: slower: 150 ns")
+    amounts = {"reference": 100.0, "new": 150.0, "difference": 50.0, "relative": 0.5}
+    # The time of the run differs too when the clock moved on between the runs.
+    moved = [c for c in timing.pop("changes") if c["path"] != "recorded"]
+    assert moved == [{"path": "timings.cpu_time_ns", **amounts}]
+    assert timing == {
+        "kind": "diff",
+        "schema": 1,
+        "suite": "s",
+        "case": "day/A",
+        "language": "cpp",
+        "platform": "m",
+        "device": "cpu",
+        "reference": "A_cpu_m.json",
+        "new": "A_cpu_m.new.json",
+    }
+    value = accepted.read(names[1])
+    assert value["outside_tolerance"] == [
+        "value: reference has 2 items, got 3",
+        "value[1]: reference 2, got 3",
+    ]
+    assert [c for c in value["changes"] if c["path"] != "recorded"] == [
+        {
+            "path": "value[1]",
+            "reference": 2,
+            "new": 3,
+            "difference": 1,
+            "relative": 0.5,
+        },
+        {"path": "value[2]", "new": 4},
+    ]
+    # They are not part of the reference, and go with the new files.
+    assert main(["compare", str(accepted.reference)]) == 1
+    accepted.accept("--filter", "day/A")
+    assert names[0] not in accepted.files() and names[1] in accepted.files()
+    assert accepted({"cpp": {**CASES, "day/A": (1.5, 150.0)}}) == 0
+    assert not [f for f in accepted.files() if f.endswith((".new.json", ".diff.json"))]
+
+
+def test_a_given_value_has_a_diff_but_no_new_file(accepted: Bench) -> None:
+    accepted.change("cpp/day/A.json", source="a paper")
+    assert accepted({"cpp": {**CASES, "day/A": (1.75, 100.0)}}) == 1
+    assert "cpp/day/A.new.json" not in accepted.files()
+    shown = accepted.read("cpp/day/A.diff.json")
+    assert "new" not in shown
+    assert [(c["path"], c["reference"], c["new"]) for c in shown["changes"]] == [
+        ("value", 1.5, 1.75)
+    ]
+    assert accepted({"cpp": CASES}) == 0
+    assert "cpp/day/A.diff.json" not in accepted.files()
+
+
+def test_a_diff_beside_the_output(accepted: Bench, tmp_path: Path) -> None:
+    before = accepted.files()
+    out = tmp_path / "out"
+    changed = {**CASES, "day/B": ([1, 3], 200.0)}
+    assert accepted({"cpp": changed}, "--output", str(out)) == 1
+    assert (out / "cpp/day/B.new.json").exists()
+    assert (out / "cpp/day/B.diff.json").exists()
+    assert accepted.files() == before
 
 
 def test_languages_must_agree(
@@ -161,16 +248,17 @@ def test_a_file_has_its_own_tolerance(accepted: Bench) -> None:
     accepted.change("cpp/day/A.json", tolerance=tolerance)
     assert accepted({"cpp": {**CASES, "day/A": (1.6, 100.0)}}) == 0
     assert accepted({"cpp": {**CASES, "day/A": (1.6, 150.0)}}) == 1
-    new = accepted.read("cpp/day/A.new.json")
-    assert (new["value"], new["tolerance"]["absolute"]) == (1.5, 0.2)
-    assert new["speed"]["m"]["cpu_time_ns"] == 150.0
+    new = accepted.read("cpp/day/A_cpu_m.new.json")
+    assert new["timings"]["cpu_time_ns"] == 150.0
+    assert "cpp/day/A.new.json" not in accepted.files()
 
 
 def test_speeds_of_another_machine_are_kept(accepted: Bench) -> None:
     assert accepted({"cpp": CASES}, "--host", "other") == 0
     accepted.accept("--filter", "day/A")
-    assert set(accepted.read("cpp/day/A.json")["speed"]) == {"m", "other"}
-    assert set(accepted.read("cpp/day/B.json")["speed"]) == {"m"}
+    speeds = reference_folder.read(accepted.reference)["cpp"]["speed"]
+    assert set(speeds) == {"m", "other"}
+    assert set(speeds["m"]["cpp"]["cpu_time_ns"]) == {"day/A", "day/B"}
 
 
 def test_a_lost_case_fails_and_names_its_file(
@@ -215,10 +303,76 @@ def test_a_bad_file_is_refused(
 def test_file_names(bench: Bench) -> None:
     assert case_path(Path("r"), "cpp", "a:b/c?") == Path("r/cpp/a%3Ab/c%3F.json")
     assert case_path(Path("r"), "cpp", "a.new") == Path("r/cpp/a%2Enew.json")
+    assert case_path(Path("r"), "cpp", "a.diff") == Path("r/cpp/a%2Ediff.json")
+    assert timing_path(Path("r"), "cpp", "a/b", "GPU / 1", "gpu") == Path(
+        "r/cpp/a/b_gpu_GPU %2F 1.json"
+    )
     for name in ("", "../a", "a//b", "/a"):
         with pytest.raises(SchemaError):
             case_path(Path("r"), "cpp", name)
     assert bench({"cpp": {"a": (1, 1.0), "A": (2, 1.0)}}) == 2
+
+
+def test_gpu_timing_is_separate_from_regression(accepted: Bench) -> None:
+    path = timing_path(accepted.reference, "cpp", "day/A", "m", "gpu")
+    path.write_text(
+        json.dumps(
+            {
+                "kind": "timing",
+                "schema": 1,
+                "suite": "s",
+                "case": "day/A",
+                "language": "cpp",
+                "platform": "m",
+                "device": "gpu",
+                "environment": "e",
+                "timings": {"gpu_time_ns": 25.0},
+            }
+        ),
+        encoding="utf-8",
+    )
+    reference = reference_folder.read(accepted.reference)["cpp"]
+    assert "speed" not in accepted.read("cpp/day/A.json")
+    assert reference["speed"]["m"]["cpp"]["gpu_time_ns"]["day/A"] == 25.0
+
+
+def test_gpu_timing_change_writes_only_a_gpu_sidecar(accepted: Bench) -> None:
+    reference = reference_folder.read(accepted.reference)
+    reference["cpp"]["tolerance"]["gpu_time"] = 0.1
+    result = {
+        "suite": "s",
+        "language": "cpp",
+        "environment": "e",
+        "optimized": True,
+        "cases": {
+            "day/A": {
+                "value": 1.5,
+                "samples_ns": [100.0] * 5,
+                "measures": {"gpu_time_ns": [25.0] * 5},
+            }
+        },
+    }
+    compared = reference_folder.compare(
+        accepted.reference, reference, [result], Run("m")
+    )
+    new = reference_folder.write_new(accepted.reference, compared, [result], "m")
+    gpu_path = timing_path(accepted.reference, "cpp", "day/A", "m", "gpu", ".new.json")
+    assert list(new) == [gpu_path]
+    assert json.loads(gpu_path.read_text(encoding="utf-8"))["timings"] == {
+        "gpu_time_ns": 25.0
+    }
+    assert "cpp/day/A.new.json" not in accepted.files()
+
+
+def test_bad_timing_is_rejected(
+    accepted: Bench, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = timing_path(accepted.reference, "cpp", "day/A", "m", "cpu")
+    data = accepted.read("cpp/day/A_cpu_m.json")
+    data["timings"]["cpu_time_ns"] = 0
+    path.write_text(json.dumps(data), encoding="utf-8")
+    assert accepted({"cpp": CASES}) == 2
+    assert f"{path}: timings.cpu_time_ns must be" in capsys.readouterr().err
 
 
 def test_accept_a_single_file(tmp_path: Path) -> None:
@@ -229,7 +383,6 @@ def test_accept_a_single_file(tmp_path: Path) -> None:
 
 
 CHANGED: Cases = {"day/A": (2.5, 100.0), "day/B": ([1, 3], 200.0)}
-ORIGINAL = ["cpp/day/A.json", "cpp/day/B.json", "python/day/A.json"]
 
 
 def contents(bench: Bench) -> dict[str, str]:
@@ -343,26 +496,26 @@ def test_a_new_file_keeps_what_the_run_does_not_change(accepted: Bench) -> None:
     accepted.change(name, comment="by hand", compare="norm", source="a paper")
     before = accepted.read(name)
     assert accepted({"cpp": {**CASES, "day/A": (1.5, 200.0)}}) == 1
-    after = accepted.read("cpp/day/A.new.json")
-    assert after["speed"]["other"] == before["speed"]["other"]
-    assert after["speed"]["m"]["cpu_time_ns"] == 200.0
-    assert after["speed"]["other"]["context"] == {"threads": "8"}
-    assert list(after) == [
-        *("schema", "suite", "case", "language", "tolerance", "compare", "source"),
-        *("value", "recorded", "speed", "comment"),
-    ]
-    for key in set(before) - {"speed"}:
-        assert after[key] == before[key]
+    after = accepted.read("cpp/day/A_cpu_m.new.json")
+    assert after["timings"]["cpu_time_ns"] == 200.0
+    assert "context" not in after
+    assert accepted.read("cpp/day/A_cpu_other.json")["context"] == {"threads": "8"}
+    assert accepted.read(name) == before
+    assert "speed" not in after and "value" not in after
 
 
 def test_a_lost_measure_leaves_the_file(accepted: Bench) -> None:
     name = "cpp/day/A.json"
     data = accepted.read(name)
-    data["speed"]["m"]["allocations"] = 3
+    timing = accepted.read("cpp/day/A_cpu_m.json")
+    timing["timings"]["allocations"] = 3
     tolerance = {**data["tolerance"], "allocations": 0}
-    accepted.change(name, tolerance=tolerance, speed=data["speed"])
+    accepted.change(name, tolerance=tolerance)
+    (accepted.reference / "cpp/day/A_cpu_m.json").write_text(
+        json.dumps(timing), encoding="utf-8"
+    )
     assert accepted({"cpp": CASES}) == 1
-    assert "allocations" not in accepted.read("cpp/day/A.new.json")["speed"]["m"]
+    assert "allocations" not in accepted.read("cpp/day/A_cpu_m.new.json")["timings"]
     accepted.accept()
     assert accepted({"cpp": CASES}) == 0
 
@@ -373,6 +526,7 @@ def test_each_file_is_read_once(
     accepted({"cpp": CASES}, "--host", "other")
     accepted.accept()
     paths: list[Path] = []
+    expected = [accepted.reference / f for f in accepted.files()]
     read_json = schema.read_json
 
     def count(path: Path) -> Any:
@@ -382,7 +536,7 @@ def test_each_file_is_read_once(
     monkeypatch.setattr(schema, "read_json", count)
     assert accepted({"cpp": CHANGED}, "--retries", "0") == 1
     files = [p for p in paths if accepted.reference in p.parents]
-    assert sorted(files) == sorted(accepted.reference / f for f in ORIGINAL)
+    assert sorted(files) == sorted(expected)
 
 
 def test_no_output_among_the_references(
@@ -424,16 +578,7 @@ def test_a_boolean_is_not_an_integer(bench: Bench, old: Any, new: Any) -> None:
         ({"language": None}, "language must be text"),
         ({"value": [1.0, float("inf")]}, "value[1] is not finite"),
         ({"tolerance": {"absolute": float("inf")}}, "tolerance absolute"),
-        ({"speed": []}, "speed must be an object"),
-        ({"speed": {"m": 3}}, "speed.m must be an object"),
-        ({"speed": {"m": {"cpu_time_ns": 1}}}, "speed.m needs environment"),
-        *(
-            (
-                {"speed": {"m": {"environment": "e", "cpu_time_ns": ns}}},
-                "speed.m.cpu_time_ns must be",
-            )
-            for ns in (0, -1.0, "1", True, float("nan"))
-        ),
+        ({"speed": {}}, "speed belongs in a platform timing file"),
     ],
 )
 def test_a_bad_field_is_named(

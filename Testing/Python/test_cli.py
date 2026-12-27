@@ -278,6 +278,53 @@ def test_a_filtered_run_keeps_the_other_cases_of_the_new_file(bench: Bench) -> N
     assert not bench.new.exists()
 
 
+def test_a_diff_beside_the_new_file(bench: Bench) -> None:
+    path = bench.folder / "s.diff.json"
+    assert bench(*bench.runner("cpp", 1.0)) == 1
+    assert not path.exists()  # there is no reference yet
+    bench.accept()
+    data = json.loads(bench.reference.read_text(encoding="utf-8"))
+    data["cases"]["b"] = {"languages": ["java"], "value": 2.0}
+    bench.reference.write_text(json.dumps(data), encoding="utf-8")
+
+    def shown() -> dict[str, Any]:
+        found: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
+        return found
+
+    def places() -> list[str]:
+        every = [change["path"] for change in shown()["changes"]]
+        return [place for place in every if not place.endswith("recorded")]
+
+    assert bench(*bench.runner("cpp", 1.5)) == 1
+    assert (shown()["reference"], shown()["new"]) == ("s.json", "s.new.json")
+    assert places() == ["cases.a.value"]
+    (text,) = shown()["outside_tolerance"]["a"]
+    assert text.startswith("cpp: value: reference 1.0, got 1.5")
+    # A run of some cases keeps what the earlier one found of the others.
+    new = json.loads(bench.new.read_text(encoding="utf-8"))
+    new["cases"]["b"]["value"] = 2.5
+    bench.new.write_text(json.dumps(new), encoding="utf-8")
+    path.write_text(json.dumps({"outside_tolerance": {"a": ["old"], "b": ["kept"]}}))
+    assert bench(*bench.runner("cpp", 1.25), "--filter", "a") == 1
+    assert places() == ["cases.a.value", "cases.b.value"]
+    assert shown()["outside_tolerance"]["b"] == ["kept"]
+    assert "got 1.25" in shown()["outside_tolerance"]["a"][0]
+    bench.new.unlink()
+    # Nothing differs any more, or it is accepted.
+    assert bench(*bench.runner("cpp", 1.0)) == 0
+    assert not path.exists()
+    assert bench(*bench.runner("cpp", 1.5)) == 1
+    assert main(["accept", str(bench.reference)]) == 0
+    assert not path.exists()
+    # A given value has a diff, but no new file.
+    data = json.loads(bench.reference.read_text(encoding="utf-8"))
+    data["cases"]["a"]["source"] = "a paper"
+    bench.reference.write_text(json.dumps(data), encoding="utf-8")
+    assert bench(*bench.runner("cpp", 1.75)) == 1
+    assert not bench.new.exists() and "new" not in shown()
+    assert places() == ["cases.a.value"]
+
+
 def test_accept_checks_a_single_file(
     bench: Bench, capsys: pytest.CaptureFixture[str]
 ) -> None:

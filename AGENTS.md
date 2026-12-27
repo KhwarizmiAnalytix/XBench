@@ -11,6 +11,8 @@ reference. `README.md` describes the behaviour.
 - Never overwrite a reference in a run: write the `.new.json` file and let the user accept it
   (`xbench accept`). `compare.py` records what changed in `Comparison.changed`: decide by that,
   never by `==`, for which `True` and `1` are equal.
+- `diff.py` shows what a run changes, in a `.diff.json` file beside each new file. It judges
+  nothing, and nothing reads it as a reference.
 - A reference is one file, or a folder with a file per language and case (`folder.py`). Keep both
   judged by `compare.py`.
 - Keep the package free of dependencies, and the harnesses to the standard library.

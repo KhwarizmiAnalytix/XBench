@@ -20,13 +20,14 @@ import shlex
 import subprocess
 import sys
 import tempfile
-from collections.abc import Iterable, Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 from xbench import (
     accept as acc,
     compare as cmp,
+    diff,
     folder as fld,
     provenance,
     report,
@@ -93,7 +94,8 @@ def _parser() -> argparse.ArgumentParser:
         "--output",
         type=Path,
         help="the updated reference (default: <reference>.new.json beside it; for a "
-        "folder, <case>.new.json beside each file that differs)",
+        "folder, <case>.new.json beside each file that differs). A .diff.json file "
+        "beside each new one shows what it changes",
     )
     run.add_argument(
         "--filter",
@@ -299,7 +301,7 @@ def _compare(args: argparse.Namespace) -> int:
     path = args.result or (args.reference if folder else new[0])
     if args.result is None and not (new and new[0].exists()):
         raise SchemaError(
-            f"{path} holds no {fld.NEW} file: xbench run writes one when a case differs"
+            f"{path} holds no {diff.NEW} file: xbench run writes one for what differs"
             if folder
             else f"{path} does not exist: xbench run writes it when something differs"
         )
@@ -372,15 +374,17 @@ def _run(args: argparse.Namespace) -> int:
     _protect({"--output": args.output, **exports}, into)
     if not folder:
         output = args.output or _new_file(args.reference)
-        _protect(exports, {"over the new values": output})
+        shown = diff.diff_path(output)
+        _protect(exports, {"over the new values": output, "over the diff": shown})
     if args.export_json:
         _protect({"--junit": args.junit}, {"over --export-json": args.export_json})
     for path in exports.values():
         if path:  # a run that fails must not leave the outcome of another
             path.unlink(missing_ok=True)
     saved: Json | None = None
+    files: dict[Path, Json] = {}  # of a folder, what each one holds
     if folder:
-        saved = fld.read(args.reference) or None
+        saved = fld.read(args.reference, files=files) or None
     elif args.reference.exists():
         saved = _read_reference(args.reference)
 
@@ -431,44 +435,100 @@ def _run(args: argparse.Namespace) -> int:
     if args.export_json:
         schema.write_json(args.export_json, report.as_json(outcome))
     if folder:
-        _write_new_files(args, comparison, results, host)
+        _write_new_files(args, files, comparison, results, host)
     else:
-        _write_new_file(args, reference, comparison)
+        _write_new_file(args, reference, comparison, results)
     return 1 if comparison.failed else 0
 
 
 def _write_new_files(
-    args: argparse.Namespace, comparison: Comparison, results: Iterable[Json], host: str
+    args: argparse.Namespace,
+    files: Mapping[Path, Json],
+    comparison: Comparison,
+    results: Sequence[Json],
+    host: str,
 ) -> None:
     folder = args.output or args.reference
     if args.output is None:
         ran = [result["language"] for result in results]
         fld.remove_new(folder, ran, args.filter)
-    if written := fld.write_new(folder, comparison, results, host):
+    written = fld.write_new(folder, comparison, results, host)
+    shown = fld.write_diffs(args.reference, folder, files, written, comparison, results)
+    if shown:
+        print(f"Differences: {len(shown)} file(s) in {folder}")
+    if written:
         print(f"New values: {len(written)} file(s) in {folder}")
         if args.output is None:
             print(f"To accept them: xbench accept {args.reference}")
 
 
 def _write_new_file(
-    args: argparse.Namespace, reference: Json, comparison: Comparison
+    args: argparse.Namespace,
+    reference: Json,
+    comparison: Comparison,
+    results: Sequence[Json],
 ) -> None:
     output = args.output or _new_file(args.reference)
+    updated = comparison.updated
     if args.filter and args.output is None and output.exists():
-        _update_new_file(output, reference, comparison, args.filter)
+        updated = _update_new_file(output, reference, comparison, args.filter)
     elif comparison.changed:
         schema.write_json(output, comparison.updated)
     elif args.output is None:
         output.unlink(missing_ok=True)  # left by an earlier run, now out of date
+    if args.reference.exists():
+        _write_diff(args, reference, updated, comparison, results)
     if comparison.changed:
         print(f"New values: {output}")
         print(f"To accept them: xbench accept {args.reference}")
 
 
+def _write_diff(
+    args: argparse.Namespace,
+    reference: Json,
+    updated: Json,
+    comparison: Comparison,
+    results: Sequence[Json],
+) -> None:
+    """Show what ``updated`` changes, and the values that it does not take."""
+    output = args.output or _new_file(args.reference)
+    path = diff.diff_path(output)
+    outside: dict[str, list[str]] = {}
+    if args.filter and args.output is None and path.exists():
+        # The other cases did not run: what an earlier run said of them still holds.
+        earlier = schema.read_json(path).get("outside_tolerance", {})
+        outside = {x: texts for x, texts in earlier.items() if args.filter not in x}
+    for check in comparison.checks:
+        texts = [f"{check.language}: {text}" for text in diff.outside([check])]
+        if texts:
+            outside.setdefault(check.case, []).extend(texts)
+    cases = dict(updated["cases"])
+    for (_, name), value in reversed(cmp.refused(comparison, results).items()):
+        cases[name] = {**cases[name], "value": value}  # that of the first language
+    changes = list(diff.changes(reference, {**updated, "cases": cases}))
+    if changes:
+        document = {
+            "kind": diff.DIFF_KIND,
+            "schema": diff.DIFF_SCHEMA,
+            "suite": reference["suite"],
+            "reference": args.reference.name,
+            **({"new": output.name} if output.exists() else {}),
+            "outside_tolerance": outside,
+            "changes": changes,
+        }
+        schema.write_json(path, document)
+        print(f"Differences: {path}")
+    elif args.output is None:
+        path.unlink(missing_ok=True)
+
+
 def _update_new_file(
     path: Path, reference: Json, comparison: Comparison, case_filter: str
-) -> None:
-    """Bring the new file of an earlier run up to date with a run of some cases."""
+) -> Json:
+    """Bring the new file of an earlier run up to date with a run of some cases.
+
+    Returns the reference that it holds now.
+    """
     try:
         candidate = schema.check_reference(schema.read_json(path))
         if candidate["suite"] != reference["suite"]:
@@ -478,15 +538,16 @@ def _update_new_file(
             schema.write_json(path, comparison.updated)
         else:
             print(f"note: {path} cannot be accepted: {error}")
-        return
+        return comparison.updated
     merged = cmp.keep_other_cases(candidate, comparison.updated, case_filter)
     if schema.same_json(merged, reference):
         path.unlink()
-        return
+        return reference
     # Its other cases are as old as before: `xbench accept` warns by the time.
     times = path.stat()
     schema.write_json(path, merged)
     os.utime(path, ns=(times.st_atime_ns, times.st_mtime_ns))
+    return merged
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -70,6 +70,9 @@ class Comparison:
     # (language, case, kind of check) of each entry of ``updated`` that is new,
     # different or dropped. Decide by it, not ==, for which True and 1 are equal.
     changed: set[tuple[str, str, str]] = field(default_factory=set)
+    # (language, case) of each value outside tolerance that ``updated`` does not take,
+    # because the one of the reference is given.
+    kept: set[tuple[str, str]] = field(default_factory=set)
 
     @property
     def failed(self) -> bool:
@@ -297,7 +300,7 @@ def compare(reference: Json, results: Sequence[Json], run: Run) -> Comparison:
     notes: list[str] = []
     changed: set[tuple[str, str, str]] = set()
     sources: dict[str, str] = {}  # case -> the language its new value comes from
-    kept: set[str] = set()  # cases that differ from a given value
+    kept: set[tuple[str, str]] = set()  # what differs from a given value
 
     for result in results:
         language = result["language"]
@@ -311,7 +314,7 @@ def compare(reference: Json, results: Sequence[Json], run: Run) -> Comparison:
             check = _check_value(name, language, entry, case["value"], tolerance)
             checks.append(check)
             if check.status is Status.FAIL and entry and is_given(entry):
-                kept.add(name)
+                kept.add((language, name))
             elif check.status is not Status.PASS:
                 changed.add((language, name, "value"))
                 target = updated["cases"].setdefault(name, {"languages": []})
@@ -397,11 +400,23 @@ def compare(reference: Json, results: Sequence[Json], run: Run) -> Comparison:
                 )
     if kept:
         notes.append(
-            f"{some(kept)}: no new file replaces a value that has a source or is a "
-            "bound: edit the reference if it is wrong"
+            f"{some({name for _, name in kept})}: no new file replaces a value that "
+            "has a source or is a bound: edit the reference if it is wrong"
         )
     make_strict(checks, run)
-    return Comparison(checks, notes, updated, changed)
+    return Comparison(checks, notes, updated, changed, kept)
+
+
+def refused(
+    comparison: Comparison, results: Iterable[Json]
+) -> dict[tuple[str, str], Any]:
+    """The values that a run may not put in the reference, by language and case."""
+    return {
+        (result["language"], name): case["value"]
+        for result in results
+        for name, case in result["cases"].items()
+        if (result["language"], name) in comparison.kept
+    }
 
 
 def make_strict(checks: Iterable[Check], run: Run) -> None:
