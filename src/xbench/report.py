@@ -28,6 +28,7 @@ COLOR = {
     Status.NEW: YELLOW,
     Status.IMPROVED: GREEN,
     Status.UNSTABLE: YELLOW,
+    Status.WARN: YELLOW,
     Status.FAIL: RED,
 }
 MAX_ANNOTATIONS = 10  # GitHub shows no more of each step
@@ -71,7 +72,7 @@ class Outcome:
             return f"FAIL: {what} differ, of {count} checks"
         others = [
             f"{number} {status.value}"
-            for status in (Status.NEW, Status.IMPROVED, Status.UNSTABLE)
+            for status in (Status.NEW, Status.IMPROVED, Status.UNSTABLE, Status.WARN)
             if (number := sum(c.status is status for c in self.checks))
         ]
         passed = sum(c.status is Status.PASS for c in self.checks)
@@ -295,7 +296,7 @@ def as_markdown(outcome: Outcome) -> str:
     if others := [
         (c.status.name, c.case, c.language, cmp.label(c.kind), c.summary)
         for c in outcome.checks
-        if c.status in (Status.IMPROVED, Status.UNSTABLE)
+        if c.status in (Status.WARN, Status.IMPROVED, Status.UNSTABLE)
     ]:
         columns = ("status", "case", "language", "check", "result")
         lines += [*_table(columns, others), ""]
@@ -330,6 +331,10 @@ def tell_github(outcome: Outcome) -> None:
     ]
     for title, message in problems[:MAX_ANNOTATIONS]:
         print(f"::error title={_command(title, ':,')}::{_command(message)}")
+    warnings = [c for c in outcome.checks if c.status is Status.WARN]
+    for c in warnings[:MAX_ANNOTATIONS]:
+        title = _command(f"{outcome.suite}: {c.case}, {c.language}", ":,")
+        print(f"::warning title={title}::{_command(c.summary)}")
     if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
         with Path(summary).open("a", encoding="utf-8") as file:
             file.write(as_markdown(outcome))

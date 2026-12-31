@@ -153,7 +153,10 @@ def test_a_diff_shows_what_a_new_file_changes(accepted: Bench) -> None:
     amounts = {"reference": 100.0, "new": 150.0, "difference": 50.0, "relative": 0.5}
     # The time of the run differs too when the clock moved on between the runs.
     moved = [c for c in timing.pop("changes") if c["path"] != "recorded"]
-    assert moved == [{"path": "timings.cpu_time_ns", **amounts}]
+    assert moved == [
+        {"path": "timings.cpu_time_ns", **amounts},
+        {"path": "previous", "new": {"cpu_time_ns": 100.0}},
+    ]
     assert timing == {
         "kind": "diff",
         "schema": 1,
@@ -610,3 +613,18 @@ def test_a_file_that_cannot_be_written(
     output = str(accepted.folder / "file" / "new")
     assert accepted({"cpp": CHANGED}, "--output", output) == 2
     assert capsys.readouterr().err.startswith("xbench: ")
+
+
+def test_a_slower_timing_file_keeps_the_previous_one(
+    accepted: Bench, capsys: pytest.CaptureFixture[str]
+) -> None:
+    slower = {**CASES, "day/B": (CASES["day/B"][0], 400.0)}
+    runs = {"cpp": slower, "python": {"day/A": (1.5, 900.0)}}
+    assert accepted(runs) == 1
+    accepted.accept()
+    timing = accepted.read("cpp/day/B_cpu_m.json")
+    assert timing["timings"] == {"cpu_time_ns": 400.0}
+    assert timing["previous"] == {"cpu_time_ns": CASES["day/B"][1]}
+    capsys.readouterr()
+    assert accepted(runs) == 0
+    assert "1 warn" in capsys.readouterr().out

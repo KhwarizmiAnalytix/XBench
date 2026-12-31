@@ -27,6 +27,8 @@ MEASURES = {
     "allocations": "allocations",
     "allocated_bytes": "allocated_bytes",
 }
+# In a reference: the measures from before it was degraded.
+PREVIOUS = "previous"
 VALUE_TOLERANCES = ("absolute", "relative", "ulps", "sigmas")
 # How two values are compared: see xbench.values.
 MODES = ("elements", "norm", "bound", "unordered", "statistical")
@@ -179,6 +181,21 @@ def check_speeds(speeds: Any, where: str, by_case: bool) -> None:
             continue
         check_object(speeds[field], f"{where}.{field}")
         for name, value in speeds[field].items():
+            _check_amount(value, field, f"{where}.{field}.{name}")
+    if by_case and PREVIOUS in speeds:
+        check_previous(speeds[PREVIOUS], f"{where}.{PREVIOUS}", by_case=True)
+
+
+def check_previous(previous: Any, where: str, by_case: bool) -> None:
+    check_object(previous, where)
+    if unknown := set(previous) - set(MEASURES.values()):
+        raise SchemaError(f"{where}: unknown measure {', '.join(sorted(unknown))}")
+    for field, amounts in previous.items():
+        if not by_case:
+            _check_amount(amounts, field, f"{where}.{field}")
+            continue
+        check_object(amounts, f"{where}.{field}")
+        for name, value in amounts.items():
             _check_amount(value, field, f"{where}.{field}.{name}")
 
 

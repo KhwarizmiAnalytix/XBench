@@ -18,7 +18,14 @@ from enum import Enum
 from typing import Any
 
 from xbench import values
-from xbench.schema import check_reference, check_report, Json, MEASURES, SchemaError
+from xbench.schema import (
+    check_reference,
+    check_report,
+    Json,
+    MEASURES,
+    PREVIOUS,
+    SchemaError,
+)
 
 
 class Status(Enum):
@@ -29,6 +36,8 @@ class Status(Enum):
     IMPROVED = "improved"
     # Outside tolerance, but so are the samples from one another: it shows nothing.
     UNSTABLE = "unstable"
+    # Slower or bigger than the figure from before the reference was degraded.
+    WARN = "warn"
     FAIL = "fail"  # the only one that fails a run
 
 
@@ -222,6 +231,35 @@ def _check_measure(
     return check
 
 
+def _against_previous(check: Check, before: float, worse: float) -> None:
+    """Warn when a measure is still worse than before its reference was degraded."""
+    if check.actual is None or check.status is Status.UNSTABLE:
+        return
+    change = check.actual / before - 1 if before else (math.inf if check.actual else 0)
+    if change <= worse:
+        return
+    old = f"previous {amount(check.kind, before)}, {change:+.1%}"
+    if check.status is Status.FAIL:
+        check.diffs.append(f"{label(check.kind)}: also worse than {old}")
+    else:
+        check.status = Status.WARN
+        check.summary += f"; still worse than {old} (tolerance {worse:.0%})"
+
+
+def _keep_previous(
+    previous: Json, column: str, name: str, check: Check, worse: float
+) -> None:
+    """Keep the figure from before while the new one is worse than it."""
+    before = previous.get(column, {}).get(name, check.reference)
+    if before is not None and check.actual is not None:
+        if check.actual > before * (1 + worse):
+            previous.setdefault(column, {})[name] = before
+            return
+    previous.get(column, {}).pop(name, None)
+    if not previous.get(column, True):
+        del previous[column]
+
+
 def _details(case: Json) -> str:
     """What the speed of a case does not show: waiting, threads and throughput."""
     cpu, time = statistics.median(measured(case)["speed"]), elapsed(case)
@@ -307,6 +345,7 @@ def compare(reference: Json, results: Sequence[Json], run: Run) -> Comparison:
         speeds = reference["speed"].get(run.host, {}).get(language, {})
         notes += _environment_notes(language, speeds, result)
         new: dict[str, dict[str, float]] = {}  # measure -> case -> what to record
+        previous = copy.deepcopy(speeds.get(PREVIOUS, {}))
 
         for name, case in result["cases"].items():
             entry = reference["cases"].get(name)
@@ -357,6 +396,10 @@ def compare(reference: Json, results: Sequence[Json], run: Run) -> Comparison:
                     else:
                         value = float(f"{check.actual:.6g}")
                         new.setdefault(column, {})[name] = value
+                        _keep_previous(previous, column, name, check, worse)
+                before = speeds.get(PREVIOUS, {}).get(column, {}).get(name)
+                if before is not None:
+                    _against_previous(check, before, worse)
 
         if new:
             machine = updated["speed"].setdefault(run.host, {})
@@ -372,6 +415,8 @@ def compare(reference: Json, results: Sequence[Json], run: Run) -> Comparison:
             }
             for column, amounts in new.items():
                 machine[language].setdefault(column, {}).update(amounts)
+            if previous:
+                machine[language][PREVIOUS] = previous
 
     for result in results:
         language = result["language"]
@@ -633,6 +678,8 @@ def _forget(updated: Json, name: str, language: str) -> None:
     for machine in updated["speed"].values():
         for column in MEASURES.values():
             machine.get(language, {}).get(column, {}).pop(name, None)
+            before = machine.get(language, {}).get(PREVIOUS, {})
+            before.get(column, {}).pop(name, None)
 
 
 def keep_other_cases(candidate: Json, updated: Json, case_filter: str) -> Json:
@@ -655,6 +702,15 @@ def keep_other_cases(candidate: Json, updated: Json, case_filter: str) -> Json:
                 _take(taken.setdefault(column, {}), new.get(column, {}), case_filter)
                 if not taken[column]:
                     del taken[column]
+            before = copy.deepcopy(taken.get(PREVIOUS, {}))
+            for column in MEASURES.values():
+                kept = before.setdefault(column, {})
+                _take(kept, new.get(PREVIOUS, {}).get(column, {}), case_filter)
+                if not kept:
+                    del before[column]
+            taken = {key: value for key, value in taken.items() if key != PREVIOUS}
+            if before:
+                taken[PREVIOUS] = before
             if all(taken.get(c) == new.get(c) for c in MEASURES.values()):
                 taken = new  # nothing of the earlier run is left
             if any(column in taken for column in MEASURES.values()):

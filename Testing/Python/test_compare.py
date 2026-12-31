@@ -543,3 +543,30 @@ def test_languages_must_agree_with_the_first() -> None:
     assert failure.summary == "differs from cpp in this run"
     assert failure.diffs[0].startswith("value: cpp 1.0, got 1.1, difference 0.1")
     assert cmp.missing_cases(results) == {"java": ["cpp only"]}
+
+
+def speed(comparison: Comparison) -> Check:
+    return next(c for c in comparison.checks if c.kind == "speed")
+
+
+def test_a_degraded_speed_keeps_the_old_one_and_is_judged_against_both() -> None:
+    base = reference(result("cpp", {"a": 1.0}, ns=100.0))
+    degraded = compare(base, [result("cpp", {"a": 1.0}, ns=150.0)])
+    assert speed(degraded).status is Status.FAIL
+    accepted = degraded.updated
+    machine = accepted["speed"][HOST]["cpp"]
+    assert machine["cpu_time_ns"] == {"a": 150.0}
+    assert machine["previous"] == {"cpu_time_ns": {"a": 100.0}}
+
+    still = compare(accepted, [result("cpp", {"a": 1.0}, ns=150.0)])
+    assert speed(still).status is Status.WARN
+    assert not still.failed
+    assert still.updated == accepted
+
+    worse = compare(accepted, [result("cpp", {"a": 1.0}, ns=200.0)])
+    assert speed(worse).status is Status.FAIL
+    assert worse.updated["speed"][HOST]["cpp"]["previous"] == machine["previous"]
+
+    back = compare(accepted, [result("cpp", {"a": 1.0}, ns=100.0)])
+    assert speed(back).status is Status.IMPROVED
+    assert "previous" not in back.updated["speed"][HOST]["cpp"]

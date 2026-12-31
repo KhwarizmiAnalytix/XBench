@@ -18,7 +18,7 @@ from urllib.parse import quote
 from xbench import compare as cmp, diff, schema
 from xbench.compare import Check, Comparison, Run, Status
 from xbench.diff import DIFF, NEW
-from xbench.schema import Json, MEASURES, SchemaError
+from xbench.schema import Json, MEASURES, PREVIOUS, SchemaError
 
 CASE_SCHEMA = 1
 TIMING_KIND = "timing"
@@ -122,9 +122,11 @@ def _read_timing(path: Path, data: Any, folder: Path, ending: str) -> Json:
         schema.check_object(data["timings"], "timings")
         if unknown := set(data["timings"]) - set(MEASURES.values()):
             raise SchemaError(f"unknown timing {', '.join(sorted(unknown))}")
+        schema.check_previous(data.get(PREVIOUS, {}), PREVIOUS, by_case=False)
         device = data["device"]
         if any(
-            (column in GPU_COLUMNS) != (device == "gpu") for column in data["timings"]
+            (column in GPU_COLUMNS) != (device == "gpu")
+            for column in [*data["timings"], *data.get(PREVIOUS, {})]
         ):
             raise SchemaError("CPU and GPU timings need separate files")
         for column, amount in data["timings"].items():
@@ -214,6 +216,8 @@ def read(
         speeds = reference["speed"].setdefault(host, {}).setdefault(language, {})
         for column, amount in measured.items():
             speeds.setdefault(column, {})[name] = amount
+        for column, amount in data.get(PREVIOUS, {}).items():
+            speeds.setdefault(PREVIOUS, {}).setdefault(column, {})[name] = amount
         if measured:
             texts = {"": data["environment"], **data.get("context", {})}
             for key, text in texts.items():
@@ -369,6 +373,13 @@ def write_new(
                         if name in (amounts := speeds.get(column, {}))
                     },
                 }
+                before = speeds.get(PREVIOUS, {})
+                if kept := {
+                    column: amounts[name]
+                    for column in columns
+                    if name in (amounts := before.get(column, {}))
+                }:
+                    data[PREVIOUS] = kept
                 if speeds.get("context") or result.get("context"):
                     data["context"] = speeds.get("context", result.get("context", {}))
                 if speeds.get("recorded"):

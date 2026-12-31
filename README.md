@@ -301,11 +301,33 @@ language, ends it with status 2 and nothing changes. If a file cannot be moved, 
 moved go back. It warns when a reference changed after the run that wrote its new file, and when
 a single file drops cases.
 
+## A degraded speed keeps the old one
+
+When you accept a speed that is slower, or a count that is bigger, than the reference by more
+than the tolerance, the old figure stays beside the new one, as `previous`:
+
+```json
+"timings": {"cpu_time_ns": 3.0},
+"previous": {"cpu_time_ns": 2.0}
+```
+
+In a single reference file, `previous` is inside the speeds of a language, by case. Every later
+run is judged against both:
+
+| The run is | Status |
+| --- | --- |
+| Worse than the accepted figure | `FAIL` |
+| Within it, but still worse than `previous` | `WARN`: the run passes |
+| Back within `previous` | As usual |
+
+Degrading again keeps the first `previous`, so that small losses do not add up unseen. A new
+file drops `previous` once the figure it records is back within it.
+
 ## What counts as a difference
 
 | Result | Exit status |
 | --- | --- |
-| Everything within tolerance, or only `NEW` entries | 0 |
+| Everything within tolerance, or only `NEW` and `WARN` entries | 0 |
 | A value or a speed outside tolerance, a case without a reference value, or a lost case | 1 |
 | A program that fails, or a file that cannot be read | 2, and no new file |
 
