@@ -6,6 +6,7 @@
 xbench run --reference curves.json --runner cpp=build/bench
 xbench compare curves.json [report.json]
 xbench accept curves.json
+xbench chart before=a.json after=b.json
 xbench cmake-dir
 
 Exit status of run and compare: 0 when nothing is outside tolerance, 1 when something
@@ -26,6 +27,7 @@ from typing import Any
 
 from xbench import (
     accept as acc,
+    chart,
     compare as cmp,
     diff,
     folder as fld,
@@ -68,6 +70,23 @@ def _positive(text: str) -> int:
     if number < 1:
         raise argparse.ArgumentTypeError("must be at least 1")
     return number
+
+
+def _labelled(text: str) -> tuple[str, Path]:
+    label, separator, path = text.partition("=")
+    if not separator:
+        return Path(text).stem, Path(text)
+    if not label or not path:
+        raise argparse.ArgumentTypeError(f"{text!r} is not [LABEL=]FILE")
+    return label, Path(path)
+
+
+def _group(text: str) -> tuple[str, list[str]]:
+    name, value = _named_text(text)
+    texts = [part for part in value.split(",") if part]
+    if not texts:
+        raise argparse.ArgumentTypeError(f"{text!r} is not NAME=TEXT[,TEXT]")
+    return name, texts
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -191,6 +210,29 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help="check the new files and list them, but change nothing",
     )
+    graph = commands.add_parser(
+        "chart", help="draw the speed of saved runs relative to the first one"
+    )
+    graph.add_argument(
+        "reports",
+        type=_labelled,
+        nargs="+",
+        metavar="[LABEL=]FILE",
+        help="files of run --export-json from one machine, the baseline first",
+    )
+    graph.add_argument(
+        "--group",
+        type=_group,
+        action="append",
+        default=[],
+        metavar="NAME=TEXT[,TEXT]",
+        help="a series of the cases whose name contains a TEXT; repeat for more. A case "
+        "goes to the first group that takes it (default: one group of all cases)",
+    )
+    graph.add_argument(
+        "--filter", default="", metavar="TEXT", help="only cases whose name contains it"
+    )
+    graph.add_argument("--svg", type=Path, metavar="FILE", help="also draw it as SVG")
     commands.add_parser("cmake-dir", help="print the value for XBench_DIR")
     return parser
 
@@ -359,6 +401,41 @@ def _accept(args: argparse.Namespace) -> int:
         return 0
     acc.put_in_place(new)
     print(f"accepted {len(new)} file(s)")
+    return 0
+
+
+def _chart(args: argparse.Namespace) -> int:
+    labels = [label for label, _ in args.reports]
+    groups = args.group or [("all cases", [""])]
+    if len(args.reports) < 2:
+        raise SchemaError("chart needs a baseline and at least one more report")
+    if len({name for name, _ in groups}) != len(groups):
+        raise SchemaError("two groups have one name")
+    if len(groups) > chart.MAX_GROUPS:
+        raise SchemaError(f"at most {chart.MAX_GROUPS} groups can be told apart")
+    if args.svg:
+        _protect({"--svg": args.svg}, {f"over {p}": p for _, p in args.reports})
+    runs, machines = [], set()
+    for _, path in args.reports:
+        try:
+            report_file = schema.read_json(path)
+            times = schema.case_times(report_file)
+        except SchemaError as error:
+            raise SchemaError(f"{path}: {error}") from error
+        machines.add(str(report_file.get("context", {}).get("cpu", "")))
+        runs.append({n: t for n, t in times.items() if args.filter in n})
+    data = cmp.relative_times(runs, groups)
+    if not data.groups:
+        raise SchemaError("no case is in every report and in a group")
+    print(chart.as_text(labels, data))
+    if len(machines) > 1:
+        print(f"note: the reports come from different machines: {sorted(machines)}")
+    if data.left_out:
+        print(f"note: {data.left_out} case(s) are not in every report, or in no group")
+    if args.svg:
+        args.svg.parent.mkdir(parents=True, exist_ok=True)
+        args.svg.write_text(chart.as_svg(labels, data), encoding="utf-8")
+        print(f"Chart: {args.svg}")
     return 0
 
 
@@ -556,8 +633,13 @@ def main(argv: list[str] | None = None) -> int:
         print((Path(__file__).parent / "cmake").as_posix())
         return 0
     try:
-        command = {"run": _run, "compare": _compare, "accept": _accept}[args.command]
-        return command(args)
+        commands = {
+            "run": _run,
+            "compare": _compare,
+            "accept": _accept,
+            "chart": _chart,
+        }
+        return commands[args.command](args)
     except (SchemaError, OSError) as error:
         print(f"xbench: {error}", file=sys.stderr)
         return 2

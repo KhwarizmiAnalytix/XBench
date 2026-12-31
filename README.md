@@ -83,6 +83,12 @@ the report and the exit status are those of `xbench run`, and nothing is written
 compared for the machine that the result comes from; choose another with `--host`. A reference
 file has one value for all languages, so its value lines say `all`.
 
+### The chart of what failed
+
+When a speed, or another measure, is outside tolerance, the report of `run` and `compare` also
+draws it: a bar for each, the run divided by the reference, with `|` at the reference. The
+20 farthest from it are drawn and the others counted. Values are not drawn.
+
 ### Run some of the cases
 
 `--filter df` runs only the cases whose name contains `df`, in every language. The others are
@@ -116,6 +122,23 @@ notes, the results of each language, and a `benchmarks` list with the `name`, `c
 has no `real_time`, because XBench measures only CPU time. A run that ends with status 2 writes
 no such file. Neither `--export-json` nor `--output` may name the reference or a file inside a
 reference folder.
+
+### Chart several runs
+
+`xbench chart` draws the speed of saved runs relative to the first one: for each, the median
+over the cases of its CPU time divided by that of the baseline. Lower is faster. Save a report
+of each version on the same machine, then name the baseline first:
+
+```bash
+xbench run --reference reference/curves --runner cpp=build/bench --export-json v1.json
+xbench chart v1=v1.json v2=v2.json --group overnight=ESTR,SOFR --group swaps=swap --svg speed.svg
+```
+
+A `--group` takes the cases whose name contains one of its texts, and a case goes to the first
+group that takes it. There are at most four. Without one, all cases make one group. Only cases
+that every report has are counted, and the others are reported. The chart is printed, and
+`--svg` also writes it as an image with a tooltip on each bar. It judges nothing: the exit
+status is 0, or 2 when a file cannot be used.
 
 ## Use it from CMake
 

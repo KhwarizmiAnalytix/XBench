@@ -470,6 +470,44 @@ def missing_cases(results: Sequence[Json]) -> dict[str, list[str]]:
     }
 
 
+@dataclass(frozen=True)
+class Relative:
+    """Speeds of several runs relative to the first one."""
+
+    groups: list[str]
+    ratios: list[list[float]]  # of each group, one for each run
+    cases: dict[str, int]  # how many each group holds
+    left_out: int  # cases that not every run has, or that are in no group
+
+
+def relative_times(
+    runs: Sequence[Mapping[str, float]], groups: Sequence[tuple[str, Sequence[str]]]
+) -> Relative:
+    """For each group, the median over its cases of time / time in the first run.
+
+    A case belongs to the first group with a text that its name contains. Only cases
+    that every run has count, so that all runs are measured on the same ones.
+    """
+    every = set().union(*runs)
+    shared = set(runs[0]).intersection(*runs[1:])
+    members: dict[str, list[str]] = {name: [] for name, _ in groups}
+    for case in sorted(shared):
+        for name, texts in groups:
+            if any(text in case for text in texts):
+                members[name].append(case)
+                break
+    used = {name: cases for name, cases in members.items() if cases}
+    return Relative(
+        groups=list(used),
+        ratios=[
+            [statistics.median(run[c] / runs[0][c] for c in cases) for run in runs]
+            for cases in used.values()
+        ],
+        cases={name: len(cases) for name, cases in used.items()},
+        left_out=len(every) - sum(map(len, used.values())),
+    )
+
+
 def speed_ratios(results: Sequence[Json]) -> dict[str, dict[str, float]]:
     """Case -> language -> its time divided by that of the first language.
 

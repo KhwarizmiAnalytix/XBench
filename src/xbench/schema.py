@@ -266,3 +266,26 @@ def check_report(data: Any, suite: str | None) -> Json:
         check_text(result["language"], f"results[{i}].language")
         check_result(result, result["language"], suite)
     return data
+
+
+_UNIT_NS = {"ns": 1.0, "us": 1e3, "ms": 1e6, "s": 1e9}
+
+
+def case_times(data: Any) -> dict[str, float]:
+    """The CPU time in ns of each case of a file of ``xbench run --export-json``."""
+    if not isinstance(data, dict) or data.get("schema") != REPORT_SCHEMA:
+        raise SchemaError(f"not an xbench report of schema {REPORT_SCHEMA}")
+    entries = data.get("benchmarks")
+    if not isinstance(entries, list) or not entries:
+        raise SchemaError("holds no speed: run without --values-only")
+    times: dict[str, float] = {}
+    for entry in entries:
+        try:
+            ns = entry["cpu_time"] * _UNIT_NS[entry["time_unit"]]
+            name = entry["name"]
+            if not (isinstance(name, str) and 0 < ns < float("inf")):
+                raise ValueError
+        except (KeyError, TypeError, ValueError) as error:
+            raise SchemaError(f"not a benchmark: {entry!r}") from error
+        times[name] = ns
+    return times

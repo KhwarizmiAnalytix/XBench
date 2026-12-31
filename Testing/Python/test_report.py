@@ -62,6 +62,7 @@ def test_in_the_terminal(outcome: Outcome, capsys: pytest.CaptureFixture[str]) -
     assert (
         "IMPROVED  c    cpp   speed  50 ns ±0.0%, reference 100 ns, -50.0%" in lines[6]
     )
+    assert "  d/cpp    2.00  ████████████████████|███████████████████" in lines
     assert lines[-6:] == [
         "time / cpp      java",
         "a|b            3.00x",

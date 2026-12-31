@@ -13,12 +13,12 @@ import re
 import statistics
 import sys
 import xml.etree.ElementTree as ET
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from xbench import compare as cmp
+from xbench import chart, compare as cmp
 from xbench.compare import Check, Comparison, Run, Status
 from xbench.schema import Json, REPORT_SCHEMA
 
@@ -111,12 +111,28 @@ def show(outcome: Outcome, color: bool) -> None:
         print("  ".join([paint(word, code), *others, c.summary]))
         for diff in c.diffs:
             print(f"        {paint(diff, code)}")
+    _show_failures(outcome, paint)
     _show_ratios(outcome)
     for line in outcome.coverage:
         print(line)
     for note in outcome.comparison.notes:
         print(paint(f"note: {note}", YELLOW))
     print(paint(outcome.total, RED if outcome.failures else GREEN))
+
+
+def _show_failures(outcome: Outcome, paint: Callable[[str, str], str]) -> None:
+    """Draw how far each measure that fails the run is from its reference."""
+    codes: dict[str, str] = {}
+    failed: list[tuple[str, float]] = []
+    for c in outcome.failures:
+        if c.kind != "value" and c.actual is not None and c.reference:
+            name = f"{c.case}/{c.language}"
+            if c.kind != "speed":
+                name += f" {cmp.label(c.kind)}"
+            codes[name] = COLOR[c.status]
+            failed.append((name, c.actual / c.reference))
+    for name, line in chart.of_failures(failed):
+        print(paint(line, codes[name]) if name else line)
 
 
 def _columns(outcome: Outcome) -> list[str]:
